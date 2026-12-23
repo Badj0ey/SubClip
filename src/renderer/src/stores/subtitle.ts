@@ -30,7 +30,22 @@ import { useSettingsStore } from './settings'
  * 刻意放在模块级普通变量而不是 store state 里：它是 DOM 回调，
  * 进响应式只会徒增开销，而且没有任何界面需要「观察」它。
  */
+let openSeq = 0
+let compareSeq = 0
 let scroller: ((index: number) => void) | null = null
+/**
+ * 「先把正在编辑的那条提交掉」的回调，由阅读区组件注册。
+ *
+ * 换文档时 cues 会被整体替换，未提交的行内编辑会连对象一起消失，
+ * 所以 open() 必须在动 state 之前先让编辑区保存。
+ */
+let editFlusher: (() => Promise<void>) | null = null
+
+/** 把 IPC 抛出的异常整理成一句可读文案（去掉 Electron 的调用前缀） */
+function readableError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '')
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').trim() || '未知错误'
+}
 
 interface UndoEntry {
   docId: number
@@ -78,6 +93,9 @@ export const useSubtitleStore = defineStore('subtitle', {
     comparePage: null as number | null,
     /** 对照轨的正文 */
     compareCues: [] as Cue[],
+    /** 对照轨正在加载 / 最近一次加载失败的原因 */
+    compareLoading: false,
+    compareError: '',
 
     /* ------------------------------- 编辑撤销栈 ------------------------------ */
     // 撤销 / 重做栈刻意不放进 state 的深层响应式对象里：里面存的是 cue 快照，
@@ -126,9 +144,19 @@ export const useSubtitleStore = defineStore('subtitle', {
      */
     async open(docId: number, focusOrigIndex?: number): Promise<void> {
       const ui = useUiStore()
+      // 先提交上一份文档里未保存的行内编辑，再换 cues（否则编辑内容会静默丢失）
+      if (editFlusher) {
+        try {
+          await editFlusher()
+        } catch {
+          /* 编辑区自己会提示失败；这里不能再挡着文档切换 */
+        }
+      }
+      const seq = ++openSeq
       ui.loading = true
       try {
         const merged = await window.api.loadMerged(docId)
+        if (seq !== openSeq) return
         if (!merged) {
           ui.showToast('字幕不存在', 'error')
           return
@@ -149,9 +177,10 @@ export const useSubtitleStore = defineStore('subtitle', {
         ui.view = 'library'
         // 换文档了，对照轨要跟着重算（不在同一视频里就自动关掉）
         await this.loadSiblingDocs()
+        if (seq !== openSeq) return
         emit('subtitle.docChanged', { docId })
       } finally {
-        ui.loading = false
+        if (seq === openSeq) ui.loading = false
       }
     },
 
@@ -159,8 +188,9 @@ export const useSubtitleStore = defineStore('subtitle', {
     async reload(): Promise<void> {
       const id = this.activeDocId
       if (id == null) return
+      const seq = openSeq
       const merged = await window.api.loadMerged(id)
-      if (!merged) return
+      if (!merged || seq !== openSeq || this.activeDocId !== id) return
       this.doc = merged.doc as SubtitleDoc
       this.video = merged.video
       this.docs = merged.docs as SubtitleDoc[]
@@ -172,6 +202,9 @@ export const useSubtitleStore = defineStore('subtitle', {
      * 删除节点时如果删的正是当前文档，资源库 store 会调它。
      */
     clear(): void {
+      ++openSeq
+      ++compareSeq
+      useUiStore().loading = false
       this.activeDocId = null
       this.doc = null
       this.docs = []
@@ -277,6 +310,11 @@ export const useSubtitleStore = defineStore('subtitle', {
       scroller = fn
     },
 
+    /** 阅读区注册「提交行内编辑」回调（见文件头 editFlusher 注释） */
+    registerEditFlusher(fn: (() => Promise<void>) | null): void {
+      editFlusher = fn
+    },
+
     scrollToCursor(): void {
       scroller?.(this.cursor)
     },
@@ -305,7 +343,10 @@ export const useSubtitleStore = defineStore('subtitle', {
      */
     async loadSiblingDocs(): Promise<void> {
       const id = this.doc?.id
-      this.siblingDocs = id == null ? [] : await window.api.listSiblingDocs(id)
+      const seq = openSeq
+      const docs = id == null ? [] : await window.api.listSiblingDocs(id)
+      if (seq !== openSeq || this.doc?.id !== id) return
+      this.siblingDocs = docs
       // 当前对照轨已不在这个视频里（比如换视频了）就自动关掉
       if (this.compareDocId != null && !this.siblingDocs.some((d) => d.id === this.compareDocId)) {
         this.compareDocId = null
@@ -316,7 +357,11 @@ export const useSubtitleStore = defineStore('subtitle', {
 
     /** 开启 / 关闭对照，或换一条对照轨 */
     async setCompareDoc(docId: number | null): Promise<void> {
+      const seq = ++compareSeq
+      this.compareCues = []
+      this.compareError = ''
       if (docId == null) {
+        this.compareLoading = false
         this.compareDocId = null
         this.comparePage = null
         this.compareCues = []
@@ -327,8 +372,22 @@ export const useSubtitleStore = defineStore('subtitle', {
       // 所以拿到结果后校验「当前要的仍是这一条」再写入。
       this.compareDocId = docId
       this.comparePage = doc?.page ?? null
-      const cues = (await window.api.getCues(docId)) as Cue[]
-      if (this.compareDocId === docId) this.compareCues = cues
+      this.compareLoading = true
+      try {
+        const cues = (await window.api.getCues(docId)) as Cue[]
+        if (seq === compareSeq && this.compareDocId === docId) this.compareCues = cues
+      } catch (err) {
+        if (seq !== compareSeq || this.compareDocId !== docId) return
+        // 失败就退回「不对照」：留着 selected 值却没有正文，界面会是一根空列，
+        // 用户既不知道失败也不知道该怎么恢复。
+        this.compareDocId = null
+        this.comparePage = null
+        this.compareCues = []
+        this.compareError = readableError(err)
+        useUiStore().showToast(`对照字幕加载失败：${this.compareError}`, 'error', 5200)
+      } finally {
+        if (seq === compareSeq) this.compareLoading = false
+      }
     },
 
     /**

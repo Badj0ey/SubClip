@@ -19,20 +19,24 @@ export interface BurnCue {
 
 /** 把秒数转成 ASS 时间戳 H:MM:SS.cc */
 export function formatAssTime(seconds: number): string {
-  const s = Math.max(0, seconds)
-  const h = Math.floor(s / 3600)
-  const m = Math.floor((s % 3600) / 60)
-  const sec = (s % 60).toFixed(2).padStart(5, '0')
-  return `${h}:${String(m).padStart(2, '0')}:${sec}`
+  // 先整体换算成「厘秒」再拆分：直接对秒做 toFixed 会在 59.995~59.999 时
+  // 进位成 `0:00:60.00`，这是非法时间码（libass 目前容忍，但不能依赖它）
+  const cs = Math.round(Math.max(0, seconds) * 100)
+  const h = Math.floor(cs / 360000)
+  const m = Math.floor((cs % 360000) / 6000)
+  const s = ((cs % 6000) / 100).toFixed(2).padStart(5, '0')
+  return `${h}:${String(m).padStart(2, '0')}:${s}`
 }
 
 /**
  * 转义字幕文本里的 ASS 控制字符。
  * - `{`/`}` 是覆盖块定界符，直接删会少字，换成全角括号最接近原意；
+ * - 反斜杠先换成全角，否则用户文本里的 `\N` / `\h` 会被 libass 当成换行/硬空格；
  * - 换行转成 `\N`（ASS 软换行），否则会被当成事件结束、破坏整行解析。
  */
 export function escapeAssText(text: string): string {
   return text
+    .replace(/\\/g, '＼')
     .replace(/\r\n?/g, '\\N')
     .replace(/\n/g, '\\N')
     .replace(/\{/g, '｛')

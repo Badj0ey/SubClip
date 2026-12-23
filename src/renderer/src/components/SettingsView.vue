@@ -23,8 +23,6 @@ import {
   state,
   toast
 } from '../store'
-import { useSemanticStore } from '../stores/semantic'
-import { useAiStore } from '../stores/ai'
 import { useSettingsStore } from '../stores/settings'
 
 import { DEFAULT_NAME_TEMPLATE } from '@shared/naming'
@@ -40,33 +38,13 @@ function onNameTemplate(e: Event): void {
   void save({ sliceNameTemplate: (e.target as HTMLInputElement).value })
 }
 
-/** 切换模型下载源 */
-function onEmbedHost(e: Event): void {
-  void save({ embedHost: (e.target as HTMLSelectElement).value })
-}
-
-/* ------------------------------ AI 能力层（第六阶段） ----------------------------- */
-const ai = useAiStore()
-
-/** 切换后端后立刻探测一次，用户马上知道通不通 */
-async function onAiProvider(e: Event): Promise<void> {
-  const value = (e.target as HTMLSelectElement).value as AppSettings['aiProvider']
-  await save({ aiProvider: value })
-  await ai.probe()
-}
-
-async function probeAiNow(): Promise<void> {
-  await ai.probe()
-  if (ai.ready) toast(ai.statusText, 'success', 4600)
-  else if (ai.enabled) toast(ai.status.message || '连接失败', 'error', 6000)
-}
 
 function resetNameTemplate(): void {
   void save({ sliceNameTemplate: DEFAULT_NAME_TEMPLATE })
 }
 
 const env = ref<Record<string, { path: string; exists: boolean }> | null>(null)
-const login = ref<{ loggedIn: boolean; unknown?: boolean; name?: string }>({ loggedIn: false })
+const login = ref<{ uid?: number; loggedIn: boolean; unknown?: boolean; name?: string }>({ loggedIn: false })
 const stats = ref<{
   uploaders: number
   collections: number
@@ -86,15 +64,8 @@ const stats = ref<{
 })
 const cookieDraft = ref('')
 const checking = ref(false)
+const loading = ref(true)
 const userscript = ref<{ path: string; exists: boolean; content: string } | null>(null)
-
-/* ------------------------------ 语义检索状态 ------------------------------ */
-const semantic = useSemanticStore()
-
-async function refreshSemantic(): Promise<void> {
-  await semantic.refresh()
-  await semantic.loadModelPath()
-}
 
 const FONTS = [
   { value: '', label: '系统默认' },
@@ -107,26 +78,44 @@ const FONTS = [
 ]
 
 onMounted(async () => {
-  env.value = await window.api.checkEnv()
-  stats.value = await window.api.getStats()
+  /**
+   * 设置页的首屏依赖 8 个独立 IPC：任何一个失败都不能让整页停在
+   * 「0 / 未找到」这种假数据上，也不能让错误静默消失。
+   */
+  const results = await Promise.allSettled([
+    window.api.checkEnv().then((v) => (env.value = v)),
+    window.api.getStats().then((v) => (stats.value = v)),
+    window.api.loginStatus().then((v) => (login.value = v)),
+    window.api.userscript().then((v) => (userscript.value = v)),
+    window.api.builtinSubtitleFonts().then((v) => (builtinFonts.value = v)),
+    loadBridgeStatus()
+  ])
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+  if (failed) {
+    const msg = (failed.reason as Error)?.message ?? String(failed.reason)
+    toast(`部分设置项读取失败：${msg}`, 'error', 6000)
+  }
   // 不回显已保存的凭证，只在用户主动填写时才提交
   cookieDraft.value = ''
-  login.value = await window.api.loginStatus()
-  userscript.value = await window.api.userscript()
-  builtinFonts.value = await window.api.builtinSubtitleFonts()
-  await refreshSemantic()
-  await ai.probe()
-  await loadBridgeStatus()
+  loading.value = false
 })
 
 async function save(patch: Partial<AppSettings>): Promise<void> {
-  await settingsStore.save(patch)
-  if (state.settings) {
-    applyTheme(state.settings.theme)
-    applyReadingStyle()
+  try {
+    await settingsStore.save(patch)
+    if (state.settings) {
+      applyTheme(state.settings.theme)
+      applyReadingStyle()
+    }
+  } catch (err) {
+    // 以前这里没有 catch：保存失败时开关已经翻过去了，用户以为生效，重启才发现丢了
+    toast(`保存失败：${(err as Error).message}`, 'error', 6000)
+    // 把页面拉回主进程里的真实值
+    await settingsStore.load().catch(() => undefined)
   }
 }
 
+/** 只提交非空值：输入框留空表示「保持已保存的 Key 不变」 */
 /* ----------------------------- 字幕烧录（本地切片） ----------------------------- */
 
 const builtinFonts = ref<Array<{ family: string; label: string }>>([])
@@ -180,7 +169,31 @@ async function pickDir(field: keyof AppSettings): Promise<void> {
   toast('路径已更新', 'success')
 }
 
-/** 只检测当前登录态，不改动已保存的凭证 */
+/** 由主进程管理扫码窗口和凭证。 */
+async function changeAccount(logout = false): Promise<void> {
+  checking.value = true
+  try {
+    if (logout) {
+      await settingsStore.save({ biliCookie: '', browserSync: false })
+      cookieDraft.value = ''
+      login.value = { loggedIn: false }
+      toast('本机已退出登录，浏览器同步已关闭', 'info')
+    } else {
+      const result = await window.api.scanLogin()
+      toast(result.message, result.ok ? 'success' : 'info')
+      if (result.ok) {
+        cookieDraft.value = ''
+        await settingsStore.load()
+        login.value = await window.api.loginStatus()
+      }
+    }
+  } catch {
+    toast('账号操作失败，请重试', 'error')
+  } finally {
+    checking.value = false
+  }
+}
+
 async function checkLoginStatus(): Promise<void> {
   checking.value = true
   try {
@@ -499,15 +512,210 @@ async function openOutputDir(): Promise<void> {
   const err = await window.api.openPath(dir)
   if (err) toast(err, 'error', 4200)
 }
+async function copyPairing(){
+  const token=state.settings?.bridgeToken
+  if(!token)return
+  const ok=await window.api.copyText(token).catch(()=>false)
+  toast(ok?'配对令牌已复制，请粘贴到视频页的连接设置':'复制失败',ok?'success':'error')
+}
+const pages=["B 站账号","浏览器插件","字幕阅读","切片与导出","存储路径","快捷键","数据与帮助"]
+const page=ref(pages[0])
 </script>
 
 <template>
   <section class="pane" style="flex: 1 1 auto">
     <div class="pane-head">
       <strong style="font-size: 13px">设置</strong>
+      <span v-if="loading" class="muted" style="margin-left: auto">正在读取设置…</span>
     </div>
 
-    <div class="settings">
+    <div class="pref-grid">
+      <nav aria-label="设置分类"><button v-for="p in pages" :key="p" :aria-pressed="p===page" @click="page=p">{{p}}</button></nav>
+      <div class="settings" :key="page">
+<div v-show="page==='B 站账号'" class="pref-page">
+      <!-- 账号 -->
+      <h2>B站账号</h2>
+
+      <div class="field">
+        <label>登录状态</label>
+        <div class="row">
+          <span :style="{ color: login.loggedIn ? 'var(--success)' : login.unknown ? 'var(--warn)' : 'var(--danger)' }">
+            {{
+              login.loggedIn
+                ? `✓ 已登录${login.name ? `（${login.name}）` : ''}`
+                : login.unknown
+                  ? '? 未能向 B站 确认（网络异常，可稍后重试）'
+                  : '✗ 未登录 / 凭证已失效（画质会被限制在 480P 以内）'
+            }}
+          </span>
+          <span v-if="login.loggedIn && login.uid" class="muted">UID {{ login.uid }}</span>
+          <button class="btn primary" :disabled="checking" @click="changeAccount()">
+            {{ login.loggedIn ? '扫码切换账号' : '扫码登录 B 站' }}
+          </button>
+          <button v-if="state.settings?.secretSet?.biliCookie" class="btn sm" :disabled="checking" @click="changeAccount(true)">退出登录</button>
+          <button class="btn sm" :disabled="checking" @click="checkLoginStatus">
+            {{ checking ? '检测中…' : '重新检测' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="field" style="align-items: flex-start">
+        <label style="padding-top: 6px">从用户脚本同步</label>
+        <div class="row">
+          <span class="muted" style="line-height: 1.8">
+            <input type="checkbox" aria-label="允许浏览器同步账号" :checked="state.settings?.browserSync"
+              @change="save({ browserSync: ($event.target as HTMLInputElement).checked })" />
+            允许浏览器同步账号
+            <template v-if="!state.settings?.browserSync">（已关闭，避免覆盖扫码登录的账号）</template>
+            <template v-else-if="pluginOnline">
+              用户脚本已连接 —— 点 B 站左下角浮框里的「同步登录状态」即可，无需手动获取 Cookie。
+            </template>
+            <template v-else>
+              用户脚本未连接。安装脚本后打开任意 B 站视频页，左下角会出现「剪」按钮；
+              展开后点一次「同步登录状态」即可，免去手动配置 Cookie。
+            </template>
+          </span>
+        </div>
+      </div>
+
+      <div class="field" style="align-items: flex-start">
+        <label style="padding-top: 6px">手动填写 Cookie</label>
+        <div class="row">
+          <input
+            v-model="cookieDraft"
+            class="input grow"
+            type="password"
+            placeholder="留空表示不修改；也可只填 SESSDATA=xxxxx"
+          />
+          <button class="btn" :disabled="checking || !cookieDraft.trim()" @click="saveCookie">
+            保存
+          </button>
+        </div>
+      </div>
+      <div class="hint">
+        仅在不方便使用用户脚本时需要。在浏览器登录 bilibili.com 后，从开发者工具复制 Cookie 粘贴到此处。
+      </div>
+
+
+</div>
+<div v-show="page==='浏览器插件'" class="pref-page">
+      <!-- 浏览器用户脚本通信 -->
+      <h2>浏览器插件</h2>
+      <div class="field">
+        <label>用户脚本</label>
+        <div class="row">
+          <input :value="userscript?.path" class="input grow" readonly />
+          <button class="btn" :disabled="!userscript?.exists" @click="openUserscriptFolder">
+            打开所在文件夹
+          </button>
+          <button class="btn primary" :disabled="!userscript?.content" @click="copyUserscript">
+            复制脚本
+          </button>
+        </div>
+      </div>
+      <div class="hint">
+        安装：先装 <a href="https://www.tampermonkey.net/" @click.prevent="openTampermonkey">篡改猴（Tampermonkey）</a>，
+        点上面的「复制脚本」→ 篡改猴「添加新脚本」→ 粘贴并保存；
+        也可以直接打开脚本所在文件夹，把 <code>SubClip.user.js</code> 拖进浏览器。
+        Chrome / Edge 142+ 首次连接会询问「本地网络访问」，请在弹窗里允许；没弹窗就点左下角浮框的「待授权」重试。
+      </div>
+
+
+      <div class="field">
+        <label>本地端口</label>
+        <div class="row">
+          <input
+            :value="state.settings?.port"
+            class="input"
+            type="number"
+            style="width: 120px"
+            @change="onPort"
+          />
+          <button class="btn" @click="onRestartBridge">重启服务</button>
+          <span class="muted">仅监听 127.0.0.1，用户脚本通过该端口连接</span>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>服务状态</label>
+        <div class="row">
+          <span
+            :style="{ color: state.bridge?.running ? 'var(--success)' : 'var(--danger)' }"
+          >
+            {{ state.bridge?.running ? `✓ 运行中 · ws://127.0.0.1:${state.bridge.port}` : '✗ 未运行' }}
+          </span>
+        </div>
+      </div>
+
+      <div v-if="state.bridge?.error" class="hint" style="color: var(--danger)">
+        {{ state.bridge.error }}
+      </div>
+
+      <div class="field">
+        <label>配对令牌</label>
+        <div class="row">
+          <input
+            :value="state.settings?.bridgeToken" readonly
+            class="input grow"
+            spellcheck="false"
+            placeholder="可选，留空表示只做来源校验"
+          />
+          <button v-if="state.settings?.bridgeToken" class="btn" @click="copyPairing">复制令牌</button>
+            <button class="btn" @click="generateBridgeToken">生成</button>
+          <button class="btn" @click="clearBridgeToken">清除</button>
+        </div>
+      </div>
+      <div class="hint">
+        新安装默认生成随机配对令牌，浮框「连接设置」里需要填同值才能连上；旧版本升级的用户保持原值不受影响。
+        留空只做来源校验（放行 B 站页面，但防不住本机其它程序伪造来源），可点「清除」恢复。
+      </div>
+
+      <div class="field" style="align-items: flex-start">
+        <label style="padding-top: 6px">用户脚本连接</label>
+        <div class="col grow">
+          <div v-if="!connectedClients.length" class="muted">暂无用户脚本连接</div>
+          <template v-else>
+            <div v-for="c in clientDetails" :key="c.id" class="client-row">
+              <span :style="{ color: 'var(--success)' }">
+                ✓ {{ c.browser }} v{{ c.version }}
+              </span>
+              <span
+                class="proto-chip"
+                :class="{ warn: c.outdated }"
+                :title="
+                  c.legacy
+                    ? 'v4 及更早的用户脚本不带能力表，桌面端保留基础兼容，但补抓与分块功能需要新版脚本'
+                    : `协议 v${c.protocol}（桌面端 v${BRIDGE_PROTOCOL_VERSION}）`
+                "
+              >
+                协议 v{{ c.protocol }}
+              </span>
+              <span v-if="c.legacy" class="muted" style="font-size: 12px">未声明能力（老版本）</span>
+              <template v-else>
+                <span v-if="!c.caps.length" class="muted" style="font-size: 12px">未声明任何能力</span>
+                <span v-for="cap in c.caps" :key="cap" class="cap-chip">{{ cap }}</span>
+              </template>
+              <span v-if="c.noAutoCookie" style="font-size: 12px; color: var(--warn)">
+                脚本过旧 · 不会自动同步登录态
+              </span>
+            </div>
+            <div v-if="hasOldScript" class="hint" style="margin-top: 4px">
+              有用户脚本版本低于 v3.18.8，不会把浏览器里的登录态自动同步过来；
+              桌面端凭证过期后会静默掉到 480P。请用下方的「复制脚本」重新安装一次（覆盖旧脚本即可）。
+            </div>
+            <div v-if="hasOutdatedClient" class="hint" style="margin-top: 4px">
+              有用户脚本的协议版本低于桌面端（v{{ BRIDGE_PROTOCOL_VERSION }}），部分新功能可能不可用；
+              到脚本管理器里点一次「检查更新」即可。
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <div v-if="lastEventText" class="hint">最近事件：{{ lastEventText }}</div>
+
+
+</div>
+<div v-show="page==='字幕阅读'" class="pref-page">
       <!-- 字幕显示 -->
       <h2>字幕显示</h2>
       <div class="field">
@@ -580,88 +788,9 @@ async function openOutputDir(): Promise<void> {
         </div>
       </div>
 
-      <!-- 快捷键 -->
-      <h2>
-        快捷键
-        <button class="btn sm" style="float: right; font-weight: 400" @click="resetAllShortcuts">
-          恢复全部默认
-        </button>
-      </h2>
 
-      <div v-if="conflicts.length" class="hint warn-hint">
-        ⚠ 检测到快捷键冲突：{{ conflictText }}
-      </div>
-
-      <div v-for="def in SHORTCUT_DEFS" :key="def.id" class="field">
-        <label>{{ def.label }}</label>
-        <div class="row">
-          <button
-            class="btn shortcut-key"
-            :class="{ recording: recording === def.id, conflict: conflictIds.has(def.id) }"
-            @click="startRecord(def.id)"
-          >
-            {{ recording === def.id ? '按下按键…' : formatBinding(shortcutMap[def.id]) }}
-          </button>
-          <button
-            class="btn sm"
-            :disabled="shortcutMap[def.id] === DEFAULT_SHORTCUTS[def.id]"
-            @click="resetOne(def.id)"
-          >
-            重置
-          </button>
-          <span class="muted">{{ def.description }}</span>
-        </div>
-      </div>
-      <div class="hint">
-        点击按键按钮后按下新的组合键即可修改，按 Esc 取消录制。
-        提示：Shift + 单击字幕行可连续选择一段。
-      </div>
-
-      <!-- 路径设置 -->
-      <h2>路径设置</h2>
-      <div class="field">
-        <label>旧版字幕正文目录</label>
-        <div class="row">
-          <input :value="state.settings?.subtitleCacheDir" class="input grow" readonly />
-          <button class="btn" @click="pickDir('subtitleCacheDir')">选择…</button>
-        </div>
-      </div>
-      <div class="hint">
-        仅用于迁移：新版已把字幕正文存进数据库，这里指的是旧版本放 <code>&lt;docId&gt;.json</code> 的位置。
-        首次启动会自动从这里导入，导入完成后就不再使用；留空则用默认位置。
-      </div>
-      <div class="field">
-        <label>外部切片工具目录</label>
-        <div class="row">
-          <input
-            :value="state.settings?.sliceToolDir"
-            class="input grow"
-            readonly
-            placeholder="可选，未设置"
-          />
-          <button class="btn" @click="pickDir('sliceToolDir')">选择…</button>
-        </div>
-      </div>
-      <div class="hint">
-        <template v-if="!state.settings?.sliceToolDir">
-          未设置（可选）。本地切片已内置，只有走「导出表格 → 手动导入 Edge 扩展」这条旧路径时才需要填。
-        </template>
-        <span
-          v-else
-          :style="{ color: env?.sliceToolDir?.exists ? 'var(--success)' : 'var(--danger)' }"
-        >
-          {{ env?.sliceToolDir?.exists ? '✓ 目录存在' : '✗ 目录不存在' }}
-        </span>
-      </div>
-      <div class="field">
-        <label>切片表输出目录</label>
-        <div class="row">
-          <input :value="state.settings?.outputDir" class="input grow" readonly />
-          <button class="btn" @click="pickDir('outputDir')">选择…</button>
-          <button class="btn" @click="openOutputDir">打开</button>
-        </div>
-      </div>
-
+</div>
+<div v-show="page==='切片与导出'" class="pref-page">
       <!-- 本地切片 -->
       <h2>
         本地切片
@@ -690,6 +819,15 @@ async function openOutputDir(): Promise<void> {
         本地切片使用安装包内置的 ffmpeg，装好即可用，不需要单独安装。只有想换用别的版本时，
         才需要点「选择…」指定，或把 <code>ffmpeg.exe</code> 放到用户数据目录的
         <code>bin\</code> 下；「获取 ffmpeg」会打开官方下载页。
+      </div>
+
+      <div class="field">
+        <label>视频编码</label>
+        <label class="row">
+          <input type="checkbox" :checked="state.settings?.preferNvenc"
+            @change="save({ preferNvenc: ($event.target as HTMLInputElement).checked })" />
+          优先使用 NVIDIA NVENC，失败时改用 CPU（直接复制视频流时不转码）
+        </label>
       </div>
 
       <!-- 字幕烧录 -->
@@ -749,217 +887,11 @@ async function openOutputDir(): Promise<void> {
         </div>
       </template>
 
-      <!-- ------------------------------ 语义检索 ------------------------------ -->
-      <h2 class="sec">语义检索（按意思搜）</h2>
-      <div class="hint" style="margin-top: -4px">
-        全文检索找的是「字面」，语义检索找的是「意思」：搜「怎么把长视频切成短视频」
-        也能命中完全不含这几个字的段落。它需要本地模型（约 95MB，只需下一次）与一次建索引，
-        <b>不影响</b>普通检索。
-      </div>
-
-      <div class="field">
-        <label>模型</label>
-        <div class="row">
-          <span :style="{ color: semantic.status.modelReady ? 'var(--success)' : 'var(--text-dim)' }">
-            {{ semantic.status.modelReady ? `✓ 已下载（${semantic.status.modelSizeMb}MB）` : '✗ 未下载' }}
-          </span>
-          <input :value="state.settings?.embedModel" class="input grow" readonly />
-          <button
-            class="btn primary"
-            :disabled="semantic.status.busy === 'downloading'"
-            @click="semantic.downloadModel()"
-          >
-            {{ semantic.status.busy === 'downloading' ? '下载中…' : '下载模型' }}
-          </button>
-          <button
-            class="btn"
-            :disabled="!semantic.status.modelReady"
-            @click="semantic.deleteModel()"
-          >
-            删除
-          </button>
-        </div>
-      </div>
-
-      <div v-if="semantic.status.message" class="hint" style="margin-top: -2px">
-        {{ semantic.status.message }}
-      </div>
-
-      <div class="field">
-        <label>索引</label>
-        <div class="row">
-          <span class="muted">
-            {{ semantic.status.indexedChunks }} / {{ semantic.status.totalChunks }} 段已索引
-            <template v-if="semantic.status.totalChunks">（{{ semantic.progress }}%）</template>
-          </span>
-          <button
-            class="btn primary"
-            :disabled="!semantic.status.modelReady || semantic.status.indexing"
-            @click="semantic.startIndex()"
-          >
-            开始 / 继续建索引
-          </button>
-          <button class="btn" :disabled="!semantic.status.indexing" @click="semantic.stopIndex()">
-            暂停
-          </button>
-          <button class="btn danger" :disabled="!semantic.status.indexedChunks" @click="semantic.clearIndex()">
-            清空索引
-          </button>
-        </div>
-      </div>
-
-      <div class="field">
-        <label>下载源</label>
-        <div class="row">
-          <select :value="state.settings?.embedHost" class="select" @change="onEmbedHost">
-            <option value="https://hf-mirror.com">hf-mirror.com（国内推荐）</option>
-            <option value="https://huggingface.co">huggingface.co（官方）</option>
-          </select>
-          <label class="row" style="gap: 4px; margin-left: 8px">
-            <input
-              type="checkbox"
-              :checked="state.settings?.embedInsecureTls"
-              @change="save({ embedInsecureTls: ($event.target as HTMLInputElement).checked })"
-            />
-            跳过模型下载的证书校验（不安全）
-          </label>
-        </div>
-      </div>
-      <div class="hint">
-        如果模型下载时提示证书错误，建议先检查网络环境，或切换下载地址。<b>跳过证书校验会降低连接安全性，仅在了解风险时使用。</b>你也可以手动下载模型文件，放到以下目录：
-        <br />
-        <code>{{ semantic.modelPath }}</code>
-        <br />
-        需要以下文件：<code>config.json</code>、<code>tokenizer.json</code>、<code>tokenizer_config.json</code>、
-        <code>special_tokens_map.json</code>、<code>vocab.txt</code>、<code>onnx/model_quantized.onnx</code>
-      </div>
-
-      <!-- ------------------------------- AI 助手 ------------------------------- -->
-      <h2 class="sec">AI 助手</h2>
-      <div class="hint" style="margin-top: -4px">
-        AI 默认关闭，不影响字幕检索和视频剪辑。生成结果保存在本机；如果使用云端服务，相关字幕会发送给你配置的服务商。
-      </div>
-
-      <div class="field">
-        <label>AI 服务</label>
-        <div class="row">
-          <select :value="state.settings?.aiProvider" class="select" @change="onAiProvider">
-            <option value="off">关闭 AI（默认）</option>
-            <option value="ollama">Ollama（在本机运行）</option>
-            <option value="openai">OpenAI 兼容接口</option>
-          </select>
-          <button class="btn" :disabled="ai.probing" @click="probeAiNow">
-            {{ ai.probing ? '检测中…' : '测试连接' }}
-          </button>
-          <span :style="{ color: ai.ready ? 'var(--success)' : 'var(--text-dim)' }">
-            {{ ai.statusText }}
-          </span>
-        </div>
-      </div>
-
-      <!-- Ollama -->
-      <template v-if="state.settings?.aiProvider === 'ollama'">
-        <div class="field">
-          <label>Ollama 地址</label>
-          <div class="row">
-            <input
-              :value="state.settings?.aiOllamaUrl"
-              class="input grow"
-              spellcheck="false"
-              @change="save({ aiOllamaUrl: ($event.target as HTMLInputElement).value })"
-            />
-          </div>
-        </div>
-        <div class="field">
-          <label>模型</label>
-          <div class="row">
-            <input
-              :value="state.settings?.aiOllamaModel"
-              class="input grow"
-              spellcheck="false"
-              list="ollama-models"
-              @change="save({ aiOllamaModel: ($event.target as HTMLInputElement).value })"
-            />
-            <datalist id="ollama-models">
-              <option v-for="m in ai.status.models" :key="m" :value="m" />
-            </datalist>
-          </div>
-        </div>
-        <div class="hint">
-          未安装 Ollama？可从 <code>ollama.com</code> 下载，然后运行 <code>ollama pull qwen2.5:7b</code>
-          （可先尝试 qwen 系列模型，实际运行速度取决于电脑配置）。
-        </div>
-      </template>
-
-      <!-- OpenAI 兼容 -->
-      <template v-if="state.settings?.aiProvider === 'openai'">
-        <div class="field">
-          <label>Base URL</label>
-          <div class="row">
-            <input
-              :value="state.settings?.aiOpenaiUrl"
-              class="input grow"
-              spellcheck="false"
-              placeholder="https://api.openai.com/v1"
-              @change="save({ aiOpenaiUrl: ($event.target as HTMLInputElement).value })"
-            />
-          </div>
-        </div>
-        <div class="field">
-          <label>API Key</label>
-          <div class="row">
-            <input
-              :value="state.settings?.aiOpenaiKey"
-              class="input grow"
-              type="password"
-              spellcheck="false"
-              placeholder="sk-..."
-              @change="save({ aiOpenaiKey: ($event.target as HTMLInputElement).value })"
-            />
-          </div>
-        </div>
-        <div class="field">
-          <label>模型</label>
-          <div class="row">
-            <input
-              :value="state.settings?.aiOpenaiModel"
-              class="input grow"
-              spellcheck="false"
-              list="cloud-models"
-              @change="save({ aiOpenaiModel: ($event.target as HTMLInputElement).value })"
-            />
-            <datalist id="cloud-models">
-              <option v-for="m in ai.status.models.slice(0, 100)" :key="m" :value="m" />
-            </datalist>
-          </div>
-        </div>
-        <div class="hint">
-          支持 OpenAI 兼容接口，例如 DeepSeek、智谱、通义、vLLM 和 LM Studio。
-          填它们的 base URL（一般以 <code>/v1</code> 结尾）与 Key 即可。API Key 只存在本机设置文件里，
-          <b>不会</b>出现在导出的诊断信息中。
-        </div>
-      </template>
-
-      <div v-if="state.settings?.aiProvider !== 'off'" class="field">
-        <label>生成温度</label>
-        <div class="row">
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.1"
-            :value="state.settings?.aiTemperature"
-            style="width: 180px"
-            @change="save({ aiTemperature: Number(($event.target as HTMLInputElement).value) })"
-          />
-          <span class="muted">{{ state.settings?.aiTemperature }}（越低越稳定，摘要 / 标签建议 0.2~0.4 合适）</span>
-        </div>
-      </div>
-
       <div class="field">
         <label>切片画质</label>
         <div class="row">
           <select
+            :disabled="state.settings?.qualityPolicy === 'highest'"
             :value="state.settings?.sliceQuality"
             class="select"
             @change="onSliceQuality"
@@ -968,12 +900,17 @@ async function openOutputDir(): Promise<void> {
               {{ q.label }}
             </option>
           </select>
-          <span class="muted">1080P 及以上需要登录 B 站账号，游客最高 480P</span>
+          <select class="select" aria-label="画质策略" :value="state.settings?.qualityPolicy"
+            @change="save({ qualityPolicy: ($event.target as HTMLSelectElement).value as AppSettings['qualityPolicy'] })">
+            <option value="strict">仅指定画质 · 缺失时停止</option>
+            <option value="highest">最高可用画质</option>
+            <option value="fallback">允许降级并提示</option>
+          </select>
         </div>
       </div>
-      <div v-if="!state.settings?.biliCookie" class="hint warn-hint">
+      <div v-if="!state.settings?.secretSet?.biliCookie" class="hint warn-hint">
         ⚠ 没有 B 站登录凭证，切片实际最高只有 480P（B 站对未登录访问的限制，不是软件压缩）。
-        请在下方「B站账号」里登录，或点用户脚本浮框里的「同步登录状态」。
+        点击顶栏「扫码登录」，或在「B 站账号」中启用插件同步。
       </div>
 
       <div class="field">
@@ -1028,172 +965,97 @@ async function openOutputDir(): Promise<void> {
         </div>
       </div>
 
-      <!-- 浏览器用户脚本通信 -->
-      <h2>浏览器用户脚本通信</h2>
+
+</div>
+<div v-show="page==='存储路径'" class="pref-page">
+      <!-- 路径设置 -->
+      <h2>路径设置</h2>
       <div class="field">
-        <label>本地端口</label>
+        <label>旧版字幕正文目录</label>
+        <div class="row">
+          <input :value="state.settings?.subtitleCacheDir" class="input grow" readonly />
+          <button class="btn" @click="pickDir('subtitleCacheDir')">选择…</button>
+        </div>
+      </div>
+      <div class="hint">
+        仅用于迁移：新版已把字幕正文存进数据库，这里指的是旧版本放 <code>&lt;docId&gt;.json</code> 的位置。
+        首次启动会自动从这里导入，导入完成后就不再使用；留空则用默认位置。
+      </div>
+      <div class="field">
+        <label>外部切片工具目录</label>
         <div class="row">
           <input
-            :value="state.settings?.port"
-            class="input"
-            type="number"
-            style="width: 120px"
-            @change="onPort"
+            :value="state.settings?.sliceToolDir"
+            class="input grow"
+            readonly
+            placeholder="可选，未设置"
           />
-          <button class="btn" @click="onRestartBridge">重启服务</button>
-          <span class="muted">仅监听 127.0.0.1，用户脚本通过该端口连接</span>
+          <button class="btn" @click="pickDir('sliceToolDir')">选择…</button>
+        </div>
+      </div>
+      <div class="hint">
+        <template v-if="!state.settings?.sliceToolDir">
+          未设置（可选）。本地切片已内置，只有走「导出表格 → 手动导入 Edge 扩展」这条旧路径时才需要填。
+        </template>
+        <span
+          v-else
+          :style="{ color: env?.sliceToolDir?.exists ? 'var(--success)' : 'var(--danger)' }"
+        >
+          {{ env?.sliceToolDir?.exists ? '✓ 目录存在' : '✗ 目录不存在' }}
+        </span>
+      </div>
+      <div class="field">
+        <label>切片表输出目录</label>
+        <div class="row">
+          <input :value="state.settings?.outputDir" class="input grow" readonly />
+          <button class="btn" @click="pickDir('outputDir')">选择…</button>
+          <button class="btn" @click="openOutputDir">打开</button>
         </div>
       </div>
 
-      <div class="field">
-        <label>服务状态</label>
+
+</div>
+<div v-show="page==='快捷键'" class="pref-page">
+      <!-- 快捷键 -->
+      <h2>
+        快捷键
+        <button class="btn sm" style="float: right; font-weight: 400" @click="resetAllShortcuts">
+          恢复全部默认
+        </button>
+      </h2>
+
+      <div v-if="conflicts.length" class="hint warn-hint">
+        ⚠ 检测到快捷键冲突：{{ conflictText }}
+      </div>
+
+      <div v-for="def in SHORTCUT_DEFS" :key="def.id" class="field">
+        <label>{{ def.label }}</label>
         <div class="row">
-          <span
-            :style="{ color: state.bridge?.running ? 'var(--success)' : 'var(--danger)' }"
+          <button
+            class="btn shortcut-key"
+            :class="{ recording: recording === def.id, conflict: conflictIds.has(def.id) }"
+            @click="startRecord(def.id)"
           >
-            {{ state.bridge?.running ? `✓ 运行中 · ws://127.0.0.1:${state.bridge.port}` : '✗ 未运行' }}
-          </span>
-        </div>
-      </div>
-
-      <div v-if="state.bridge?.error" class="hint" style="color: var(--danger)">
-        {{ state.bridge.error }}
-      </div>
-
-      <div class="field">
-        <label>配对令牌</label>
-        <div class="row">
-          <input
-            :value="state.settings?.bridgeToken"
-            class="input grow"
-            spellcheck="false"
-            placeholder="可选，留空表示只做来源校验"
-          />
-          <button class="btn" @click="generateBridgeToken">生成</button>
-          <button class="btn" @click="clearBridgeToken">清除</button>
+            {{ recording === def.id ? '按下按键…' : formatBinding(shortcutMap[def.id]) }}
+          </button>
+          <button
+            class="btn sm"
+            :disabled="shortcutMap[def.id] === DEFAULT_SHORTCUTS[def.id]"
+            @click="resetOne(def.id)"
+          >
+            重置
+          </button>
+          <span class="muted">{{ def.description }}</span>
         </div>
       </div>
       <div class="hint">
-        新安装默认生成随机配对令牌，浮框「连接设置」里需要填同值才能连上；旧版本升级的用户保持原值不受影响。
-        留空只做来源校验（放行 B 站页面，但防不住本机其它程序伪造来源），可点「清除」恢复。
+        点击按键按钮后按下新的组合键即可修改，按 Esc 取消录制。
+        提示：Shift + 单击字幕行可连续选择一段。
       </div>
 
-      <div class="field" style="align-items: flex-start">
-        <label style="padding-top: 6px">用户脚本连接</label>
-        <div class="col grow">
-          <div v-if="!connectedClients.length" class="muted">暂无用户脚本连接</div>
-          <template v-else>
-            <div v-for="c in clientDetails" :key="c.id" class="client-row">
-              <span :style="{ color: 'var(--success)' }">
-                ✓ {{ c.browser }} v{{ c.version }}
-              </span>
-              <span
-                class="proto-chip"
-                :class="{ warn: c.outdated }"
-                :title="
-                  c.legacy
-                    ? 'v4 及更早的用户脚本不带能力表，桌面端保留基础兼容，但补抓与分块功能需要新版脚本'
-                    : `协议 v${c.protocol}（桌面端 v${BRIDGE_PROTOCOL_VERSION}）`
-                "
-              >
-                协议 v{{ c.protocol }}
-              </span>
-              <span v-if="c.legacy" class="muted" style="font-size: 12px">未声明能力（老版本）</span>
-              <template v-else>
-                <span v-if="!c.caps.length" class="muted" style="font-size: 12px">未声明任何能力</span>
-                <span v-for="cap in c.caps" :key="cap" class="cap-chip">{{ cap }}</span>
-              </template>
-              <span v-if="c.noAutoCookie" style="font-size: 12px; color: var(--warn)">
-                脚本过旧 · 不会自动同步登录态
-              </span>
-            </div>
-            <div v-if="hasOldScript" class="hint" style="margin-top: 4px">
-              有用户脚本版本低于 v3.18.8，不会把浏览器里的登录态自动同步过来；
-              桌面端凭证过期后会静默掉到 480P。请用下方的「复制脚本」重新安装一次（覆盖旧脚本即可）。
-            </div>
-            <div v-if="hasOutdatedClient" class="hint" style="margin-top: 4px">
-              有用户脚本的协议版本低于桌面端（v{{ BRIDGE_PROTOCOL_VERSION }}），部分新功能可能不可用；
-              到脚本管理器里点一次「检查更新」即可。
-            </div>
-          </template>
-        </div>
-      </div>
 
-      <div v-if="lastEventText" class="hint">最近事件：{{ lastEventText }}</div>
-
-      <div class="field">
-        <label>用户脚本</label>
-        <div class="row">
-          <input :value="userscript?.path" class="input grow" readonly />
-          <button class="btn" :disabled="!userscript?.exists" @click="openUserscriptFolder">
-            打开所在文件夹
-          </button>
-          <button class="btn" :disabled="!userscript?.content" @click="copyUserscript">
-            复制脚本
-          </button>
-        </div>
-      </div>
-      <div class="hint">
-        安装：先装 <a href="https://www.tampermonkey.net/" @click.prevent="openTampermonkey">篡改猴（Tampermonkey）</a>，
-        点上面的「复制脚本」→ 篡改猴「添加新脚本」→ 粘贴并保存；
-        也可以直接打开脚本所在文件夹，把 <code>SubClip.user.js</code> 拖进浏览器。
-        Chrome / Edge 142+ 首次连接会询问「本地网络访问」，请在弹窗里允许；没弹窗就点左下角浮框的「待授权」重试。
-      </div>
-
-      <!-- 账号 -->
-      <h2>B站账号</h2>
-
-      <div class="field">
-        <label>登录状态</label>
-        <div class="row">
-          <span :style="{ color: login.loggedIn ? 'var(--success)' : login.unknown ? 'var(--warn)' : 'var(--danger)' }">
-            {{
-              login.loggedIn
-                ? `✓ 已登录${login.name ? `（${login.name}）` : ''}`
-                : login.unknown
-                  ? '? 未能向 B站 确认（网络异常，可稍后重试）'
-                  : '✗ 未登录 / 凭证已失效（画质会被限制在 480P 以内）'
-            }}
-          </span>
-          <button class="btn sm" :disabled="checking" @click="checkLoginStatus">
-            {{ checking ? '检测中…' : '重新检测' }}
-          </button>
-        </div>
-      </div>
-
-      <div class="field" style="align-items: flex-start">
-        <label style="padding-top: 6px">从用户脚本同步</label>
-        <div class="row">
-          <span class="muted" style="line-height: 1.8">
-            <template v-if="pluginOnline">
-              用户脚本已连接 —— 点 B 站左下角浮框里的「同步登录状态」即可，无需手动获取 Cookie。
-            </template>
-            <template v-else>
-              用户脚本未连接。安装脚本后打开任意 B 站视频页，左下角会出现「剪」按钮；
-              展开后点一次「同步登录状态」即可，免去手动配置 Cookie。
-            </template>
-          </span>
-        </div>
-      </div>
-
-      <div class="field" style="align-items: flex-start">
-        <label style="padding-top: 6px">手动填写 Cookie</label>
-        <div class="row">
-          <input
-            v-model="cookieDraft"
-            class="input grow"
-            type="password"
-            placeholder="留空表示不修改；也可只填 SESSDATA=xxxxx"
-          />
-          <button class="btn" :disabled="checking || !cookieDraft.trim()" @click="saveCookie">
-            保存
-          </button>
-        </div>
-      </div>
-      <div class="hint">
-        仅在不方便使用用户脚本时需要。在浏览器登录 bilibili.com 后，从开发者工具复制 Cookie 粘贴到此处。
-      </div>
-
+</div>
+<div v-show="page==='数据与帮助'" class="pref-page">
       <!-- 数据 -->
       <h2>数据</h2>
       <div class="field">
@@ -1248,6 +1110,8 @@ async function openOutputDir(): Promise<void> {
         2. 点击「导出 CSV / XLSX」，生成切片表（列：BV号 / 分P / 开始时间 / 结束时间 / 备注）。<br />
         3. 打开 Edge 扩展《B站表格批量切片下载器》，导入该表格并开始批量下载。
       </div>
+</div>
+    </div>
     </div>
   </section>
 </template>

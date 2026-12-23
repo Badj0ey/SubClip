@@ -41,6 +41,7 @@ export interface PlayInfo {
   /** 调用方期望的清晰度，原样回传，便于比对是否被降级 */
   requested: number
   /** 稿件本身支持的最高清晰度（`accept_quality` 的最大值），接口没给时为 0 */
+  available: number[]
   qualityCap: number
 }
 
@@ -61,7 +62,7 @@ function toStream(raw: RawStream): DashStream | null {
   const backup = (raw.backupUrl?.[0] ?? raw.backup_url?.[0] ?? '') as string
   const seg = raw.segment_base ?? raw.segmentBase ?? {}
   const indexRange = String(seg.index_range ?? '')
-  if (!indexRange) return null
+  if (!indexRange || !(url || backup)) return null
   return {
     id: Number(raw.id) || 0,
     url: url || backup,
@@ -115,10 +116,22 @@ export async function getPlayInfo(
     /* 继续尝试 WBI 端点 */
   }
 
-  if (!data?.data?.dash) {
-    const key = await getWbiKey(cookie)
-    const signed = signWbi(params, key)
-    data = await requestJson(API_PLAYURL_WBI, signed, cookie)
+  const streams = (response: any): DashStream[] =>
+    ((response?.data?.dash?.video ?? []) as RawStream[])
+      .map(toStream).filter((s): s is DashStream => Boolean(s))
+  const original = pickVideo(streams(data), qn)
+  // 普通接口可能返回成功但只有低清流。登录后再核对一次 WBI，不丢弃可用的原响应。
+  if (!original || (cookie && original.id < qn && original.id <= 32)) {
+    try {
+      const signed = signWbi(params, await getWbiKey(cookie))
+      const alternate = await requestJson(API_PLAYURL_WBI, signed, cookie, 2)
+      const candidate = pickVideo(streams(alternate), qn)
+      if (candidate && (!original || (candidate.id > original.id && candidate.id <= qn))) {
+        data = alternate
+      }
+    } catch (error) {
+      if (!original) throw error
+    }
   }
 
   const d = data?.data
@@ -127,9 +140,7 @@ export async function getPlayInfo(
     throw new Error('该视频没有 DASH 流（可能是较老的 durl 格式），暂不支持本地切片')
   }
 
-  const video = ((d.dash.video ?? []) as RawStream[])
-    .map(toStream)
-    .filter((s): s is DashStream => Boolean(s))
+  const video = streams(data)
   const audio = ((d.dash.audio ?? []) as RawStream[])
     .map(toStream)
     .filter((s): s is DashStream => Boolean(s))
@@ -151,6 +162,7 @@ export async function getPlayInfo(
     duration: Number(d.timelength || 0) / 1000,
     quality: pickedVideo?.id ?? 0,
     requested: qn,
+    available: [...new Set(video.map(s => s.id))].sort((a, b) => b - a),
     qualityCap: accept.length ? Math.max(...accept) : 0
   }
 }

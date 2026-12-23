@@ -1,20 +1,13 @@
 <script setup lang="ts">
 /** The right pane only edits the current selection; execution lives in ClipJobsView. */
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { formatTime } from '@shared/time'
 import { rangeDuration, totalDuration } from '@shared/ranges'
-import { useAiStore } from '../stores/ai'
-import { useTagsStore } from '../stores/tags'
 import { useSubtitleStore } from '../stores/subtitle'
 import { useUiStore } from '../stores/ui'
-import { useResourceStore } from '../stores/resource'
 import { enqueueCurrentRanges, exportSlice, openSliceOutput, ranges, state } from '../store'
-import AiPanel from './AiPanel.vue'
-import DanmakuPanel from './DanmakuPanel.vue'
 import UiIcon from './UiIcon.vue'
 
-const ai = useAiStore()
-const tags = useTagsStore()
 const subtitle = useSubtitleStore()
 const ui = useUiStore()
 const notePrefix = ref('')
@@ -23,42 +16,6 @@ const currentTitle = computed(() => subtitle.video?.title ?? '')
 const currentBvid = computed(() => subtitle.video?.bvid ?? '')
 const currentPage = computed(() => subtitle.doc?.page ?? 1)
 const duration = computed(() => totalDuration(ranges.value))
-const aiTarget = computed(() => subtitle.doc ? {
-  type: 'video' as const,
-  id: subtitle.doc.videoId,
-  title: currentTitle.value || subtitle.doc.label
-} : null)
-
-watch(currentTitle, (title) => { notePrefix.value = title.slice(0, 40) }, { immediate: true })
-watch(() => subtitle.doc?.videoId, (id) => {
-  ai.clearTagSuggestions()
-  if (id != null) void ai.loadCachedSummary('video', id)
-  else ai.summary = ''
-}, { immediate: true })
-
-async function onAiSummary(): Promise<void> {
-  if (!aiTarget.value) { ui.showToast('请先打开一个字幕文档', 'error'); return }
-  await ai.summarize('video', aiTarget.value.id, aiTarget.value.title)
-}
-async function onAiTags(): Promise<void> {
-  if (!aiTarget.value) { ui.showToast('请先打开一个字幕文档', 'error'); return }
-  await ai.suggestTags('video', aiTarget.value.id, aiTarget.value.title)
-}
-async function applyTagSuggestions(names: string[]): Promise<void> {
-  const video = subtitle.video
-  if (!video) return
-  const ids: number[] = []
-  // 批量建标签时逐条走「静默模式」，循环结束后统一刷一次标签列表与资源树，
-  // 避免每条建议都触发两次全库 IPC（AI 一次会给 5 条建议，那就是 10 次）。
-  for (const name of names) {
-    const id = await tags.create(name, true)
-    if (id) ids.push(id)
-  }
-  await tags.load()
-  await useResourceStore().load()
-  if (ids.length) await tags.addToVideos([video.id], ids)
-  ai.clearTagSuggestions()
-}
 function normalizeGap(): void {
   const value = Number(state.maxGap)
   state.maxGap = Number.isFinite(value) ? Math.min(10, Math.max(0, value)) : 0
@@ -76,7 +33,6 @@ async function onEnqueue(): Promise<void> {
       <span class="assistant-count">{{ state.clips.length }} 个已保存片段</span>
     </header>
     <div class="pane-body">
-      <AiPanel @summary="onAiSummary" @tags="onAiTags" @apply-tags="applyTagSuggestions" />
 
       <section class="seg">
         <div class="seg-title"><UiIcon name="file-text" :size="14" /> 当前字幕</div>
@@ -87,8 +43,6 @@ async function onEnqueue(): Promise<void> {
         <div v-else class="assistant-empty">从左侧素材库打开字幕，开始选择精彩片段。</div>
       </section>
 
-      <!-- 弹幕参考：放在剪辑助手里，展开时只占右栏，不再挤压中间的字幕列表 -->
-      <DanmakuPanel v-if="subtitle.doc && currentBvid" />
 
       <section class="seg">
         <div class="seg-title">

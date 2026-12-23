@@ -32,7 +32,8 @@ export function buildRanges(
 
     if (last) {
       const sequential = cue.index === last.lastIndex + 1
-      const closeEnough = maxGap > 0 && cue.start - last.end <= maxGap
+      const previous = last.segments[last.segments.length - 1]
+      const closeEnough = previous.page === page && maxGap > 0 && cue.start - previous.end <= maxGap
       if (sequential || closeEnough) {
         last.cueIndexes.push(cue.index)
         last.lastIndex = cue.index
@@ -43,8 +44,8 @@ export function buildRanges(
           // 同一分P 内的时间轴是连续的，可以正常取并集
           seg.start = Math.min(seg.start, cue.start)
           seg.end = Math.max(seg.end, cue.end)
-          last.start = Math.min(last.start, cue.start)
-          last.end = Math.max(last.end, cue.end)
+          last.start = last.segments[0].start
+          last.end = seg.end
         } else {
           // 跨P：两个分P 的时间轴互相独立，不能做 min/max。
           // 整体范围取「第一段起点 → 最后一段终点」，实际剪裁按 segments 走。

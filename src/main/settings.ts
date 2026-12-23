@@ -15,7 +15,7 @@ import { DEFAULT_NAME_TEMPLATE } from '@shared/naming'
 
 export function defaultSettings(): AppSettings {
   return {
-    theme: 'system',
+    theme: 'dark',
     fontSize: 15,
     fontFamily: '',
     lineHeight: 1.7,
@@ -27,7 +27,9 @@ export function defaultSettings(): AppSettings {
     readLine: true,
     /** 视频预览：点击选中字幕时自动把播放器跳到那一刻（第二阶段） */
     videoAutoFollow: true,
+    preferNvenc: true,
     sliceQuality: 80,
+    qualityPolicy: 'strict',
     sliceConcurrency: 3,
     sliceNameTemplate: DEFAULT_NAME_TEMPLATE,
     /**
@@ -52,6 +54,7 @@ export function defaultSettings(): AppSettings {
     outputDir: join(app.getPath('documents'), 'subtitle-clips'),
     port: DEFAULT_PORT,
     bridgeToken: '',
+    browserSync: true,
     biliCookie: '',
     // 语义检索（第四阶段下半）。默认走国内可用的镜像：直连 huggingface.co 会因证书链不全失败
     embedModel: 'Xenova/bge-small-zh-v1.5',
@@ -98,11 +101,17 @@ function decodeSecrets(raw: Partial<AppSettings>): Partial<AppSettings> {
     const value = result[key]
     if (typeof value !== 'string' || !value.startsWith(SECRET_PREFIX)) continue
     try {
-      result[key] = safeStorage.isEncryptionAvailable()
-        ? safeStorage.decryptString(Buffer.from(value.slice(SECRET_PREFIX.length), 'base64'))
-        : ''
-    } catch {
-      result[key] = ''
+      if (!safeStorage.isEncryptionAvailable()) throw new Error('safeStorage 不可用')
+      result[key] = safeStorage.decryptString(Buffer.from(value.slice(SECRET_PREFIX.length), 'base64'))
+    } catch (err) {
+      /**
+       * 解不开时**保留原密文**，不要清成空串。
+       *
+       * 清空再被启动流程写回文件，用户就永久失去 Cookie / 配对令牌；
+       * 而保留密文至少不会让桥接退化成「无令牌只靠 Origin 白名单」。
+       * 使用方拿到的是不可用字符串（请求会被 B站 当成未登录），属于 fail-closed。
+       */
+      console.warn(`[settings] 无法解密 ${key}，已保留原密文：`, (err as Error)?.message)
     }
   }
   return result
@@ -113,10 +122,31 @@ function encodeSecrets(settings: AppSettings): AppSettings {
   if (!safeStorage.isEncryptionAvailable()) return result
   for (const key of SECRET_KEYS) {
     const value = result[key]
-    if (typeof value === 'string' && value)
+    // 已经是密文（解密失败被原样保留）就不要再加密一层，否则永远解不开
+    if (typeof value === 'string' && value && !value.startsWith(SECRET_PREFIX))
       result[key] = SECRET_PREFIX + safeStorage.encryptString(value).toString('base64')
   }
   return result
+}
+
+/**
+ * 给渲染进程的设置副本：去掉明文密钥，只保留「是否已保存」。
+ *
+ * 渲染进程是本项目的「不可信边界」（用户脚本、页面内容都可能影响它），
+ * 把解密后的 SESSDATA / API Key 常驻页面只会扩大泄露面；页面实际也只用布尔值。
+ * bridgeToken 例外：设置页需要原样展示供用户复制到用户脚本，属于设计上的可见字段。
+ */
+export function maskSettings(settings: AppSettings): AppSettings {
+  return {
+    ...settings,
+    biliCookie: '',
+    aiOpenaiKey: '',
+    secretSet: {
+      biliCookie: Boolean(settings.biliCookie),
+      bridgeToken: Boolean(settings.bridgeToken),
+      aiOpenaiKey: Boolean(settings.aiOpenaiKey)
+    }
+  }
 }
 
 export function loadSettings(): AppSettings {

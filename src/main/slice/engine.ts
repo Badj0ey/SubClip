@@ -11,7 +11,7 @@
  *
  * 任务之间串行（ffmpeg 同一时刻只跑一个），任务内部的字节区间可并发下载。
  */
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
 import { qualityLabel } from '@shared/constants'
@@ -197,6 +197,7 @@ interface RunContext {
   outDir: string
   signal: AbortSignal
   infoCache: Map<string, BiliVideoInfo>
+  onFallback: () => void
   streamCache: Map<string, PlayInfo>
   /** 烧录配置（设置里关掉时整体不传，此字段为空） */
   subtitle?: {
@@ -225,16 +226,29 @@ async function sliceSegment(
     info = await bili.getVideoInfo(bvid, ctx.cookie)
     ctx.infoCache.set(bvid, info)
   }
-  const pageInfo = info.pages.find((p) => p.page === segment.page) ?? info.pages[0]
-  if (!pageInfo?.cid) throw new Error(`找不到第 ${segment.page} P 的 cid`)
-
-  const cacheKey = `${bvid}:${pageInfo.cid}:${ctx.quality}`
+  const pageInfo = info.pages.find((p) => p.page === segment.page)
+  /**
+   * 分P 不存在时**不能**静默回退到第一 P：
+   * 那会把 P1 的画面当成 P5 交付，文件名、数据库记录、画质全按 P5 写，用户毫无察觉。
+   * 只有单 P 视频才允许忽略 page（历史任务常见 page=1…n 的脏数据）。
+   */
+  if (!pageInfo) {
+    if (info.pages.length !== 1) {
+      throw new Error(`找不到第 ${segment.page} P（该视频共 ${info.pages.length} P）`)
+    }
+    const only = info.pages[0]
+    if (!only?.cid) throw new Error('该视频没有任何可用分P')
+  }
+  const resolved = pageInfo ?? info.pages[0]
+  if (!resolved?.cid) throw new Error(`找不到第 ${segment.page} P 的 cid`)
+  const cacheKey = `${bvid}:${resolved.cid}:${ctx.quality}`
   let play = ctx.streamCache.get(cacheKey)
   if (!play) {
-    play = await getPlayInfo(bvid, pageInfo.cid, ctx.cookie, ctx.quality)
+    play = await getPlayInfo(bvid, resolved.cid, ctx.cookie, ctx.quality)
     ctx.streamCache.set(cacheKey, play)
   }
   // 缓存命中也回调一次：引擎按文案去重，同一批任务不会刷出几十条一样的提示
+  if (loadSettings().biliCookie !== ctx.cookie) throw new Error('登录状态已变更，请重新启动切片任务')
   ctx.onQuality?.(play)
   const videoStream = play.video[0]
   if (!videoStream) throw new Error('没有可用的视频流')
@@ -298,6 +312,7 @@ async function sliceSegment(
       aT: audioSeg?.t ?? 0,
       audioCodec: audioStream?.codecs ?? '',
       output,
+      onFallback: ctx.onFallback,
       assFile: assFile ?? undefined,
       fontsDir: ctx.subtitle?.fontsDir,
       signal: ctx.signal
@@ -351,18 +366,26 @@ export async function runSliceTasks(
 
   const baseCtx = {
     ffmpeg,
-    quality: settings.sliceQuality || 80,
+    quality: settings.qualityPolicy === 'highest' ? 127 : settings.sliceQuality || 80,
     concurrency: Math.max(1, Math.min(8, settings.sliceConcurrency || 3)),
     outDir,
     signal,
     infoCache: new Map<string, BiliVideoInfo>(),
     streamCache: new Map<string, PlayInfo>(),
+    onFallback: () => {
+      const message = 'NVENC 编码不可用，已切换为 CPU 编码'
+      if (!warnings.includes(message)) warnings.push(message)
+    },
     subtitle,
     /**
      * 降级提示按**文案**去重：一批 20 条任务都在 480P 时只提示一次，
      * 而不是每切完一条就弹一条一模一样的。
      */
     onQuality: (play: PlayInfo): void => {
+      if (settings.qualityPolicy === 'highest') return
+      if (settings.qualityPolicy !== 'fallback' && play.quality !== play.requested) {
+        throw new Error(`未提供 ${qualityLabel(play.requested)}，已停止该任务。可用画质：${play.available.map(qualityLabel).join('、')}。请检查账号或在设置中改选画质后重试。`)
+      }
       const text = downgradeText(play)
       if (text && !warnings.includes(text)) warnings.push(text)
     }
@@ -384,7 +407,7 @@ export async function runSliceTasks(
     const report = (phase: SlicePhase, percent: number): void => {
       onProgress({ index: i, total: tasks.length, note: label, phase, percent })
     }
-    const ctx: RunContext = { ...baseCtx, cookie: loadSettings().biliCookie, report }
+    const ctx: RunContext = { ...baseCtx, cookie: settings.biliCookie, report }
 
     // 组装要切的段：跨P 时会有多段
     const segments: SliceSegmentInput[] =
@@ -403,11 +426,12 @@ export async function runSliceTasks(
       }
     }
 
+    let output = ''
     try {
       report('resolve', 3)
       // 同名文件不覆盖：重跑同一条切片（或不同片段备注撞名）时加 -2/-3 后缀，
       // 覆盖用户已有的导出是最容易造成不可逆损失的操作（与 kit:export 的 uniqueDir 同理）。
-      const output = uniqueOutputPath(join(outDir, `${sanitizeFileName(label)}.mp4`))
+      output = uniqueOutputPath(join(outDir, `${sanitizeFileName(label)}.mp4`))
 
       // 实际拿到的画质：单段就是它，跨分P 取最低的那一段（拼接后整体按低的算）
       let pickedQuality = 0
@@ -431,6 +455,8 @@ export async function runSliceTasks(
               Math.round((s / segments.length) * 70)
             )
             const tmp = join(outDir, `.slice-part-${stamp}-${s}.mp4`)
+            // 先登记再 await：sliceSegment 抛错（下载失败/取消）时 finally 才清得到它
+            temps.push(tmp)
             const q = await sliceSegment(
               ctx,
               task.bvid,
@@ -440,19 +466,27 @@ export async function runSliceTasks(
               task.subtitleSegments?.[s]
             )
             pickedQuality = pickedQuality ? Math.min(pickedQuality, q) : q
-            temps.push(tmp)
           }
           report('mux', 88)
           try {
             await concatVideos(ffmpeg, temps, output, { signal })
-          } catch {
+          } catch (err) {
+            // 取消不是「编码参数不兼容」，不能再起一个 ffmpeg 重编码
+            if (signal.aborted) throw err
             // 各段编码参数不一致时 copy 会失败，回退到重编码
-            await concatVideos(ffmpeg, temps, output, { signal, reencode: true })
+            await concatVideos(ffmpeg, temps, output, { signal, reencode: true, onFallback: ctx.onFallback })
           }
         } finally {
           safeRemove(...temps)
         }
       }
+
+      /**
+       * ffmpeg 退出码为 0 也可能只写出一个空壳/几帧的文件（例如没有可写包、磁盘将满）。
+       * 不校验就记成功，用户会拿到一个打不开的 mp4 却看到「已完成」。
+       */
+      const size = statSync(output).size
+      if (size <= 0) throw new Error('ffmpeg 未产出有效视频文件（0 字节）')
 
       ok++
       outputs.push(output)
@@ -462,10 +496,13 @@ export async function runSliceTasks(
         status: 'ok',
         output,
         // 降级时把实际画质写进任务行，历史列表里能直接看出这条是 480P 还是 1080P
-        message: qualityNote(pickedQuality, ctx.quality)
+        message: settings.qualityPolicy === 'highest' ? qualityLabel(pickedQuality) : qualityNote(pickedQuality, ctx.quality)
       })
       report('done', 100)
     } catch (err) {
+      // 失败/取消的中间产物必须删掉：否则用户看到「已取消」，
+      // 输出目录里却留着一个打不开的 mp4，下次重跑还会生成 -2 副本
+      if (output) safeRemove(output)
       if ((err as Error).name === 'AbortError' || signal.aborted) {
         entries.push({ index: i, note: label, status: 'canceled' })
         break

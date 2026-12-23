@@ -7,11 +7,12 @@ const ui = useUiStore()
 const items = [
   { key: 'home', label: '工作台', icon: 'home', hint: '查看最近素材、收藏和任务' },
   { key: 'library', label: '素材库', icon: 'library', hint: '查看和编辑视频字幕' },
-  { key: 'search', label: '字幕检索', icon: 'search', hint: '按关键词或语义查找字幕' },
+  { key: 'search', label: '检索', icon: 'search', hint: '按关键词查找字幕' },
   { key: 'clips', label: '片段库', icon: 'scissors', hint: '管理片段和发布素材' },
-  { key: 'clipjobs', label: '剪辑任务', icon: 'queue', hint: '查看导出进度和历史记录' }
+  { key: 'studio', label: '剪辑台', icon: 'video', hint: '本地剪辑、字幕与封面' },
+  { key: 'clipjobs', label: '导出任务', icon: 'queue', hint: '查看导出进度和历史记录' }
 ] as const satisfies ReadonlyArray<{
-  key: AppNavKey; label: string; icon: 'home' | 'library' | 'search' | 'scissors' | 'queue'; hint: string
+  key: AppNavKey; label: string; icon: 'home' | 'library' | 'search' | 'scissors' | 'queue' | 'video'; hint: string
 }>
 </script>
 

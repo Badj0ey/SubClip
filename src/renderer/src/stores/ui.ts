@@ -25,7 +25,7 @@ import type { PendingCollectionHint, ToastRequest } from '@renderer/bus'
  *   它原来埋在右侧面板里，和「当前选择」挤在一起，是一个被点名的架构问题。
  * - `settings` 不在导航里：它是全局入口，放在动作区（不参与主流程）。
  */
-export type AppView = 'home' | 'library' | 'search' | 'clips' | 'clipjobs' | 'settings'
+export type AppView = 'home' | 'library' | 'search' | 'clips' | 'clipjobs' | 'studio' | 'settings'
 
 /** 出现在一级导航里的页面（不含 settings —— 它不参与主流程） */
 export type AppNavKey = Exclude<AppView, 'settings'>

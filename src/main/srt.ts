@@ -61,7 +61,7 @@ export function parseSrt(content: string): ParseResult {
   const raw: Array<{ start: number; end: number; text: string }> = []
 
   const normalized = content.replace(/^﻿/, '').replace(/\r\n?/g, '\n')
-  const blocks = normalized.split(/\n{2,}/)
+  const blocks = normalized.split(/\n(?:[ \t]*\n)+/)
 
   for (const rawBlock of blocks) {
     const block = rawBlock.replace(/^\n+|\n+$/g, '')
@@ -108,6 +108,24 @@ export function parseSrt(content: string): ParseResult {
   }))
 
   return { cues, warnings }
+}
+
+/** 将每段的相对字幕移到成片位置，无字幕的段也占用时长。 */
+export function joinSubtitleTracks(parts: { duration: number; cues: Omit<Cue, 'index'>[] }[]): Cue[] {
+  let offset = 0
+  const result: Cue[] = []
+  for (const { duration, cues } of parts) {
+    if (!Number.isFinite(duration) || duration < 0) throw new Error('片段时长无效')
+    for (const cue of cues) {
+      const start = Math.max(0, cue.start)
+      const end = Math.min(duration, cue.end)
+      if (end > start && cue.text.trim()) {
+        result.push({ index: result.length + 1, start: offset + start, end: offset + end, text: cue.text })
+      }
+    }
+    offset += duration
+  }
+  return result
 }
 
 /** 字幕列表 → SRT 文本 */
@@ -185,7 +203,9 @@ export function replaceInCues(
 
   let changed = 0
   const next = cues.map((c) => {
-    const text = c.text.replace(re, replacement)
+    // 正则模式保留 $1 等捕获组语义；字面量模式必须用函数形式，
+    // 否则替换串里的 $& / $1 会被当成特殊指令。
+    const text = useRegex ? c.text.replace(re, replacement) : c.text.replace(re, () => replacement)
     if (text === c.text) return c
     changed++
     return { ...c, text }
@@ -198,11 +218,13 @@ export function biliSubtitleToCues(json: unknown): Cue[] {
   const body = (json as { body?: Array<{ from: number; to: number; content: string }> })?.body
   if (!Array.isArray(body)) return []
   return body
-    .filter((item) => typeof item?.content === 'string' && item.content.trim())
+    .filter((item) => typeof item?.content === 'string' && item.content.trim() &&
+      typeof item.from === 'number' && Number.isFinite(item.from) && item.from >= 0 &&
+      typeof item.to === 'number' && Number.isFinite(item.to) && item.to >= item.from)
     .map((item, i) => ({
       index: i + 1,
-      start: Number(item.from) || 0,
-      end: Number(item.to) || Number(item.from) || 0,
+      start: item.from,
+      end: item.to,
       text: String(item.content).trim()
     }))
 }

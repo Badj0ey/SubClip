@@ -110,10 +110,12 @@ export async function openMediaSession(bvid: string, page: number): Promise<Medi
   const settings = loadSettings()
   const cookie = settings.biliCookie || ''
   const info = await getVideoInfo(bvid, cookie)
-  const pageInfo = info.pages.find((p) => p.page === page) ?? info.pages[0]
-  if (!pageInfo) throw new Error('找不到该分P 的播放信息')
+  const pageInfo = info.pages.find((p) => p.page === page) ?? (info.pages.length === 1 ? info.pages[0] : undefined)
+  if (!pageInfo) {
+    throw new Error(`找不到第 ${page} P（该视频共 ${info.pages.length} P）`)
+  }
 
-  const play: PlayInfo = await getPlayInfo(bvid, pageInfo.cid, cookie, settings.sliceQuality || 80)
+  const play: PlayInfo = await getPlayInfo(bvid, pageInfo.cid, cookie, settings.qualityPolicy === 'highest' ? 127 : settings.sliceQuality || 80)
   const video = play.video[0]
   if (!video) throw new Error('没有可用的视频流')
   const audio = play.audio[0] ?? null

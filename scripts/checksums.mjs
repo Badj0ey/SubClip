@@ -7,7 +7,7 @@ import { join } from 'node:path'
 
 const distDir = join(process.cwd(), 'dist')
 const outputFile = join(distDir, 'SHA256SUMS.txt')
-const wanted = /\.(exe|zip)$/i
+const wanted = /\.(exe|msi|zip|user\.js)$/i
 const packageJson = JSON.parse(await readFile(join(process.cwd(), 'package.json'), 'utf8'))
 
 async function sha256(file) {
@@ -32,7 +32,7 @@ try {
 }
 
 if (names.length === 0) {
-  console.error(`dist/ 下没有 ${packageJson.version} 的 .exe 或 .zip 产物，请先运行 npm run dist。`)
+  console.error(`dist/ 下没有 ${packageJson.version} 的 .exe、.msi 或 .zip 产物，请先运行 npm run dist。`)
   process.exit(1)
 }
 

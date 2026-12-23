@@ -4,7 +4,7 @@
  * ## 它是什么
  *
  * 把「录完 / 切完」到「能发布」之间那些**琐碎但每次都要做**的事一次做完：
- * 标题、简介、话题标签（套用第八阶段的文案模板），加上切片清单、分镜表、
+ * 标题、简介、话题标签（套用第八阶段的文案模板），加上切片清单、
  * 每个片段的字幕稿。产出一个文件夹，打开就能照着发。
  *
  * ## 为什么先做这个（不做成片拼接）
@@ -164,13 +164,6 @@ export function renderKitReadme(input: KitInput): string {
     lines.push(tags.map((t) => `#${t}`).join(' '))
     lines.push('')
   }
-
-  lines.push('## 分镜表')
-  lines.push('')
-  lines.push(renderStoryboardTable(buildStoryboard(input.clips)))
-  lines.push('')
-  lines.push('> 时间列为**原片时间**（切片工具的输入），不是成片内的时间。')
-  lines.push('')
 
   lines.push('## 片段明细')
   lines.push('')

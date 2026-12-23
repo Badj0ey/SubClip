@@ -30,6 +30,7 @@ import {
   redoDepth,
   redoLabel,
   redoLastEdit,
+  registerEditFlusher,
   registerScroller,
   selectAll,
   selectMatches,
@@ -48,7 +49,6 @@ import TimelineBar from './TimelineBar.vue'
 import type { MenuItem } from './ContextMenu.vue'
 import { useVideoStore } from '../stores/video'
 import { useSubtitleStore } from '../stores/subtitle'
-import { useAiStore } from '../stores/ai'
 import { useSettingsStore } from '../stores/settings'
 
 /**
@@ -57,7 +57,6 @@ import { useSettingsStore } from '../stores/settings'
  */
 const videoStore = useVideoStore()
 const subtitleStore = useSubtitleStore()
-const aiStore = useAiStore()
 
 /* ------------------------------ 时间轴交互（第五阶段） ------------------------------ */
 
@@ -104,16 +103,7 @@ function onTimelineSeek(payload: { index: number; second: number }): void {
   subtitleStore.followCueAt(payload.index)
 }
 
-/** 复制 AI 解释内容 */
-async function copyExplanation(): Promise<void> {
-  const key = aiStore.explanationKey
-  if (!key) return
-  const text = aiStore.explanations[key]
-  if (!text) return
-  await window.api.copyText(text)
-  toast('已复制解释', 'success')
-}
-
+const extra=ref(false)
 const showTools = ref(false)
 const canUndo = computed(() => undoDepth.value > 0)
 const canRedo = computed(() => redoDepth.value > 0)
@@ -140,7 +130,7 @@ const cueCount = computed(() => state.cues.length)
 const estimateHeight = computed(() => {
   const size = state.settings?.fontSize ?? 15
   const lh = state.settings?.lineHeight ?? 1.7
-  return Math.round(size * lh) + 16
+  return Math.max(34, Math.round(size * lh)) + 18
 })
 /** 字号 / 行距 / 字体变化时丢弃全部测量结果 */
 const styleKey = computed(
@@ -296,12 +286,15 @@ onMounted(() => {
     const i = state.cues.findIndex((c) => c.index === index)
     if (i >= 0) scrollToIndexAt(i, 0.5, 'smooth')
   })
+  // 换文档前先把正在编辑的行保存掉：cues 会被整体替换，未提交的编辑会随之消失
+  registerEditFlusher(commitEdit)
   listEl.value?.addEventListener('wheel', onWheel, { passive: false })
   scheduleReadLine()
 })
 
 onUnmounted(() => {
   registerScroller(null)
+  registerEditFlusher(null)
   if (rafRead) cancelAnimationFrame(rafRead)
   if (wheelTimer) window.clearTimeout(wheelTimer)
   listEl.value?.removeEventListener('wheel', onWheel)
@@ -505,13 +498,6 @@ const cueMenuItems = computed<MenuItem[]>(() => {
       disabled: !state.video?.bvid,
       action: () => void enqueueSingleCue(cue)
     },
-    {
-      // 第六阶段：AI 逐句解释（未启用时点它会弹提示，引导去设置）
-      label: 'AI 解释这句话',
-      icon: '🤖',
-      divider: true,
-      action: () => void aiStore.explain(cue.docId, cue.origIndex, cue.text)
-    }
   ]
   return items
 })
@@ -593,15 +579,20 @@ async function commitEdit(): Promise<void> {
     return
   }
 
+  const before = cue.text
   cue.text = next
   // 文本长度变化会影响行高，重新测量
   vlist.reset()
   const ok = await persist(cue)
-  toast(
-    ok ? `已保存第 ${idx} 条` : `第 ${idx} 条保存失败（仅本地生效）`,
-    ok ? 'success' : 'error',
-    ok ? 1600 : 4200
-  )
+  if (!ok) {
+    // 保存失败必须回滚界面：只改本地文本会让用户以为已保存，
+    // 下次重新加载文档时又悄悄变回旧内容，比直接报错更糟。
+    cue.text = before
+    vlist.reset()
+    toast(`第 ${idx} 条保存失败，已恢复原内容`, 'error', 4200)
+    return
+  }
+  toast(`已保存第 ${idx} 条`, 'success', 1600)
 }
 
 function cancelEdit(): void {
@@ -632,13 +623,31 @@ function onRowDblClick(cue: Cue, e: MouseEvent): void {
   void startEdit(cue)
 }
 
-// 换文档时退出编辑态
+// 换文档时退出编辑态（正常情况下 open() 已经先调用 commitEdit 提交）
 watch(
   () => state.doc?.id,
   () => {
     editingIndex.value = null
     cancelling = false
   }
+)
+
+/**
+ * 编辑中的行被虚拟滚动移出渲染范围时，textarea 会被卸载，但 editingIndex 还留着，
+ * 结果就是「看不见编辑框、点任何行都没反应、Esc 也退不出」。这里在行离开可见区时
+ * 主动提交；若 textarea 仍持有焦点说明只是滚动边界抖动，不打断输入。
+ */
+watch(
+  [() => vlist.startIndex.value, () => vlist.endIndex.value],
+  ([start, end]) => {
+    const idx = editingIndex.value
+    if (idx === null) return
+    const pos = state.cues.findIndex((c) => c.index === idx)
+    if (pos < 0 || (pos >= start && pos < end)) return
+    if (editEl.value && document.activeElement === editEl.value) return
+    void commitEdit()
+  },
+  { flush: 'post' }
 )
 
 // 快捷键请求编辑当前行
@@ -657,12 +666,12 @@ const totalSeconds = computed(() => totalDuration(ranges.value))
         id="search-input"
         v-model="kw"
         class="input"
-        style="width: 210px"
+        style="flex:1 1 110px;min-width:86px"
         type="search"
         placeholder="搜索字幕文本"
       />
-      <span class="muted" style="min-width: 58px">
-        {{ matchCount ? `${matchPosition} / ${matchCount}` : '无匹配' }}
+      <span class="muted" v-show="kw">
+        {{ !kw ? '' : matchCount ? `${matchPosition} / ${matchCount}` : '无匹配' }}
       </span>
       <button class="btn sm" :disabled="!matchCount" title="上一处" @click="gotoMatch(-1)">↑</button>
       <button class="btn sm" :disabled="!matchCount" title="下一处" @click="gotoMatch(1)">↓</button>
@@ -670,24 +679,13 @@ const totalSeconds = computed(() => totalDuration(ranges.value))
         选中匹配
       </button>
 
-      <span class="divider-v"></span>
-
-      <!--
-        预览收起后，这里要能把它放回来。
-        「收起」而不是「关闭」：预览是确认切片边界的主要手段，
-        彻底关掉会让人以为功能没了。
-      -->
-      <button
-        v-if="previewCollapsed"
-        class="btn sm"
-        title="展开视频预览（用来核对片段边界）"
-        @click="emit('expandPreview')"
-      >
-        🎬 展开预览
+      <button v-if="previewCollapsed" class="btn sm" @click="emit('expandPreview')">展开预览</button>
+      <button class="btn sm" title="批量替换 / 时间轴调整 / 导出 / 复制" @click="showTools = true">
+        字幕工具
       </button>
-
-      <span class="divider-v"></span>
-
+      <button class="btn sm" :class="{primary:extra}" :aria-expanded="extra" @click="extra=!extra">{{extra?'收起':'更多'}}</button>
+    </div>
+    <div v-if="extra" class="sub-toolbar secondary">
       <button class="btn sm" title="选中全部字幕" @click="selectAll">全选</button>
       <button class="btn sm" title="反选" @click="invertSelection">反选</button>
       <button class="btn sm" title="清除选择" @click="clearSelection">清除</button>
@@ -700,6 +698,7 @@ const totalSeconds = computed(() => totalDuration(ranges.value))
           class="input"
           style="width: 132px; padding: 2px 5px"
           :value="state.compareDocId ?? ''"
+          :disabled="!!state.compareLoading"
           aria-label="选择对照字幕轨"
           @change="onCompareChange"
         >
@@ -708,12 +707,10 @@ const totalSeconds = computed(() => totalDuration(ranges.value))
             P{{ d.page }} {{ d.label }}
           </option>
         </select>
+        <span v-if="state.compareLoading" class="muted" style="font-size: 12px">加载中…</span>
         <span class="divider-v"></span>
       </template>
 
-      <button class="btn sm" title="批量替换 / 时间轴调整 / 导出 / 复制" @click="showTools = true">
-        字幕工具
-      </button>
       <button
         class="btn sm"
         :disabled="!canUndo"
@@ -736,7 +733,7 @@ const totalSeconds = computed(() => totalDuration(ranges.value))
       <button
         class="btn sm"
         :class="{ primary: readLineEnabled }"
-        title="阅读条：滚动时放大突出屏幕偏上位置的那一条字幕"
+        title="突出当前阅读行"
         @click="toggleReadLine"
       >
         阅读条
@@ -746,39 +743,6 @@ const totalSeconds = computed(() => totalDuration(ranges.value))
     </div>
 
     <EditToolsDialog v-if="showTools" @close="showTools = false" />
-
-    <!-- AI 逐句解释（第六阶段）：结果会落库，同一句再点直接读缓存 -->
-    <div v-if="aiStore.explainIndex != null" class="mask" @click.self="aiStore.closeExplain()">
-      <div class="dialog ai-explain" role="dialog" aria-label="AI 解释">
-        <h3 class="ai-explain-title">
-          AI 解释
-          <span class="muted" style="font-size: 12px; font-weight: 400">
-            第 {{ aiStore.explainIndex }} 条
-          </span>
-        </h3>        <blockquote class="ai-explain-cue">
-          {{
-            state.cues.find(
-              (c) => c.docId === aiStore.explainDocId && c.origIndex === aiStore.explainIndex
-            )?.text ?? ''
-          }}
-        </blockquote>
-        <div v-if="aiStore.busyKind === 'explain'" class="muted">正在解释…</div>
-        <p v-else class="ai-explain-text">
-          {{ aiStore.explanations[aiStore.explanationKey] || '（没有结果）' }}
-        </p>
-        <div class="ai-explain-actions">
-          <button
-            class="btn sm"
-            :disabled="!aiStore.explanations[aiStore.explanationKey]"
-            @click="copyExplanation"
-          >
-            复制
-          </button>
-          <span class="grow"></span>
-          <button class="btn" @click="aiStore.closeExplain()">关闭</button>
-        </div>
-      </div>
-    </div>
 
     <!-- 时间轴（第五阶段）：拖动选择一段 → 范围内的字幕被勾选 -->
     <TimelineBar
@@ -793,7 +757,7 @@ const totalSeconds = computed(() => totalDuration(ranges.value))
     />
 
     <div v-if="!state.cues.length" class="empty pane-body">
-      <div class="empty-art">📄</div>
+      <div class="empty-art">CC</div>
       <template v-if="state.doc">该字幕文档没有内容</template>
       <template v-else>
         从左侧资源树选择一个字幕文档<br />
@@ -941,7 +905,7 @@ const totalSeconds = computed(() => totalDuration(ranges.value))
 /* 用 scale + text-stroke 做“放大加粗”，避免改变 font-weight 引起的重排 */
 .cue.read-line .text {
   display: inline-block;
-  transform: scale(1.075);
+  transform: none;
   transform-origin: left center;
   color: var(--accent);
   -webkit-text-stroke: 0.4px currentColor;

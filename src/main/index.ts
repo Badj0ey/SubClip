@@ -1,19 +1,43 @@
-import { app, BrowserWindow, dialog, session, shell } from 'electron'
-import { cpSync, existsSync, renameSync, rmSync, statSync } from 'node:fs'
+import { cancelStudio, registerStudio } from './studio'
+import { protocol, app, BrowserWindow, dialog, nativeTheme, session, shell } from 'electron'
+import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { APP_DATA_DIR } from '@shared/constants'
 import { safeExternalUrl } from '@shared/externalUrl'
 import { bridge } from './bridge'
-import { closeDb, initDb, stats } from './db'
-import { registerIpc } from './ipc'
-import { loadSettings, saveSettings } from './settings'
+import { closeDb, initDb, recoverInterruptedJobs, stats } from './db'
+import { abortRunningTasks, registerIpc } from './ipc'
+import { loadSettings } from './settings'
 import { closeAllSessions, installStreamHeaderBridge } from './media'
-import { shutdownEmbed } from './embed/engine'
 import { wireBridge } from './wire'
 
 let mainWindow: BrowserWindow | null = null
 
+/** 迁移完成标记：存在即说明旧目录已处理过，之后不再尝试 */
+const MIGRATED_MARKER = '.migrated-from-legacy'
+
+/**
+ * 单实例锁。
+ *
+ * 两个实例同时启动会各自打开同一个 SQLite 库、各自跑一次旧目录迁移，
+ * 还会抢占同一个 bridge 端口 —— 数据损坏和「端口被占用」都由此而来。
+ * 第二个实例直接退出，把焦点还给已有窗口。
+ */
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  })
+}
+
 function createWindow(): void {
+  const theme = loadSettings().theme
+  const dark = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 920,
@@ -21,7 +45,8 @@ function createWindow(): void {
     minHeight: 700,
     show: false,
     autoHideMenuBar: true,
-    backgroundColor: '#f4f6fb',
+    // 与主题一致：浅色下不再闪一下深色，深色下也不再闪白
+    backgroundColor: dark ? '#11151d' : '#f5f6f8',
     title: '字幕剪 SubClip',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -130,26 +155,14 @@ function migrateLegacyUserData(): void {
     if (legacy === current) return
     // 老目录不存在 → 首次安装或已迁移过
     if (!existsSync(legacy)) return
+    // 迁移只做一次：标记文件比「库有多大」可靠得多（小库 / WAL 库都可能只有几百 KB）
+    if (existsSync(join(current, APP_DATA_DIR, MIGRATED_MARKER))) return
 
     /**
-     * 新目录里已经有**业务数据**时才认为「已迁移过」。
-     *
-     * 注意判据要用**数据库文件的实际大小**，不能用「目录是否存在」：
-     * 首次以新名字启动时，应用会立刻建出一个**空库**，
-     * 于是 `subclip-data` 目录存在但里面什么都没有 ——
-     * 若按目录存在就跳过，就永远不会把真实数据搬过来
-     * （第一版就是这么漏的，实测以空库启动）。
-     */
-    const newDb = join(current, APP_DATA_DIR, 'srt-tool.db')
-    if (existsSync(newDb) && statSync(newDb).size > 1024 * 1024) return
-
-    /**
-     * 只搬**自己的数据**，不整体 rename userData 目录。
-     *
-     * 为什么不整体搬：Electron 在启动早期就往 userData 里写了自己的东西
-     * （缓存、Local State、Preferences…），整体 rename 会与正在运行的进程打架；
-     * 而用户真正在意的是素材库、设置、ffmpeg、模型这几样，
-     * 逐个搬既安全又能明确告诉你搬了什么。
+     * 注意：这里**绝不能**用「数据库文件大小」判断新目录是不是空壳。
+     * 新目录里可能已经有用户后来导入的数据（哪怕只有几十条字幕、库不到 1MB），
+     * 旧目录也可能因为老版本仍在运行而残留 —— 按大小判空再 rmSync 会把真实数据删掉。
+     * 现在的规则是：目标已存在就永不删除，只有**空目录**才让位。
      */
     const moved: string[] = []
     for (const [from, to] of [
@@ -160,14 +173,10 @@ function migrateLegacyUserData(): void {
       const src = join(legacy, from)
       const dest = join(current, to)
       if (!existsSync(src)) continue
-      /**
-       * 目标已存在时：**只允许覆盖空壳**（刚建出来的空库），
-       * 有真实内容就跳过 —— 宁可少搬，也不能把已有数据覆盖掉。
-       */
       if (existsSync(dest)) {
-        const isEmptyDb = dest.endsWith(APP_DATA_DIR) && !hasRealDb(dest)
-        if (!isEmptyDb) continue
-        rmSync(dest, { recursive: true, force: true })
+        // 只允许接管空目录；文件（settings.json / bin）一律保留现有版本
+        if (!isDir(dest) || readdirSync(dest).length > 0) continue
+        rmdirSync(dest)
       }
       try {
         renameSync(src, dest)
@@ -176,6 +185,13 @@ function migrateLegacyUserData(): void {
         cpSync(src, dest, { recursive: true })
       }
       moved.push(from)
+    }
+    // 无论是否真的搬了东西都写标记：旧目录残留时不能每次启动都重试并覆盖
+    try {
+      mkdirSync(join(current, APP_DATA_DIR), { recursive: true })
+      writeFileSync(join(current, APP_DATA_DIR, MIGRATED_MARKER), new Date().toISOString())
+    } catch {
+      /* 标记写不进去不影响本次迁移结果 */
     }
     if (moved.length) {
       console.log(`[migrate] 已从 ${LEGACY_USER_DATA} 迁移：${moved.join('、')}`)
@@ -186,23 +202,33 @@ function migrateLegacyUserData(): void {
   }
 }
 
-/** 该业务数据目录里是否已有「真实」数据库（大于 1MB 才算，空库只有几十 KB） */
-function hasRealDb(dir: string): boolean {
+/** 该路径是否是目录（不存在 / 无权限都返回 false） */
+function isDir(path: string): boolean {
   try {
-    const db = join(dir, 'srt-tool.db')
-    return existsSync(db) && statSync(db).size > 1024 * 1024
+    return statSync(path).isDirectory()
   } catch {
     return false
   }
 }
 
-app.whenReady().then(() => {
+protocol.registerSchemesAsPrivileged([{ scheme: 'subclip-media', privileges: { standard:true, secure:true, stream:true, supportFetchAPI:true, corsEnabled:true } }])
+app.whenReady().then(async () => {
+  // 没拿到单实例锁时直接返回：此时 app 已在退出，别再初始化数据库/端口
+  if (!gotSingleInstanceLock) return
+
   // 更名迁移：老版本的应用数据目录叫 srt-clip-helper，改名后会变成 subclip。
   // 必须在任何读写之前执行，否则会以空目录启动（用户会以为数据丢了）。
   migrateLegacyUserData()
 
   // 字幕缓存目录取自设置，便于用户自定义
   initDb(app.getPath('userData'), loadSettings().subtitleCacheDir)
+
+  // 上次异常退出时被强杀的任务会永久停在「进行中」，启动时统一收敛
+  try {
+    recoverInterruptedJobs()
+  } catch (err) {
+    console.error('[db] 恢复中断任务失败：', (err as Error).message)
+  }
 
   // 视频预览：给去往 CDN 的请求补 Referer / UA（<video> 自己不能设这些头）
   installStreamHeaderBridge(session.defaultSession)
@@ -211,13 +237,20 @@ app.whenReady().then(() => {
   wireBridge(push)
 
   const settings = loadSettings()
-  // 被纠正过的路径（例如历史遗留的 cache 目录）写回文件，避免每次启动都要修正
-  saveSettings({ subtitleCacheDir: settings.subtitleCacheDir })
+  /**
+   * 这里**不再**无条件 saveSettings()。
+   *
+   * 以前为了把被纠正的缓存路径写回文件，每次启动都整份重写设置：
+   * 一旦这次解密失败（换机器、DPAPI 异常），内存里是空的 Cookie / 令牌，
+   * 一写回文件用户的登录态和已配对连接就被永久清掉了。
+   * 路径修正在 loadSettings 内已经生效，没必要冒这个风险。
+   */
   // 启动本地服务前先装上配对令牌（留空即不校验，只靠 Origin 白名单）
   bridge.configure({ token: settings.bridgeToken })
   bridge.start(settings.port)
 
   registerIpc(() => mainWindow)
+  await registerStudio().catch(() => dialog.showErrorBox('剪辑台', '本地素材索引读取失败，剪辑台不可用。'))
   createWindow()
 
   app.on('activate', () => {
@@ -241,16 +274,24 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => {
   bridge.stop()
   closeAllSessions()
-  closeDb()
+  // macOS 关窗不退出应用，数据库要留着；真正退出由 before-quit 统一收尾
   if (process.platform !== 'darwin') app.quit()
 })
 
-app.on('before-quit', () => {
+let quitting = false
+app.on('before-quit', (event) => {
+  if (quitting) return
+  quitting = true
+  // 先阻止退出：给正在跑的 ffmpeg 一点时间响应 abort 并清掉半截文件
+  event.preventDefault()
+  cancelStudio()
+  abortRunningTasks()
   bridge.stop()
   closeAllSessions()
-  closeDb()
-  // Embedding worker 是一条活线程，不收掉 Electron 不会真正退出
-  void shutdownEmbed()
+  setTimeout(() => {
+    closeDb()
+    app.quit()
+  }, 1500)
 })
 
 // 兜底：漏网的 unhandled rejection 记日志，而不是让主进程静默退出

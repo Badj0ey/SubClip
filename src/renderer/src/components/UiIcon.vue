@@ -1,6 +1,8 @@
 <script setup lang="ts">
 /** One consistent 24px outline icon language; no icon-font or CDN dependency. */
 const paths = {
+  scan: ['M3 8V4a1 1 0 0 1 1-1h4m8 0h4a1 1 0 0 1 1 1v4m0 8v4a1 1 0 0 1-1 1h-4m-8 0H4a1 1 0 0 1-1-1v-4M3 12h18M8 7v2m4-2v2m4 6v2m-6-2v2'],
+  plugin: ['M7 3v5m10-5v5M5 8h14v4a7 7 0 0 1-14 0zM12 19v3'],
   home: ['M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z'],
   library: ['M4 4h6v16H4z', 'M10 4h6v16h-6z', 'M17 6l3-1 2 14-3 1z'],
   search: ['M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16', 'm17 17 4 4'],

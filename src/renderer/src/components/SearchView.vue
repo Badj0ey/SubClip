@@ -17,35 +17,21 @@ import { computed, onMounted, ref } from 'vue'
 import type { CueSearchHit } from '@shared/types'
 import { formatTime } from '@shared/time'
 import { useSearchStore } from '../stores/search'
-import { useSemanticStore } from '../stores/semantic'
 import { useTagsStore } from '../stores/tags'
 import { useUiStore } from '../stores/ui'
 import { toast } from '../store'
 
 const search = useSearchStore()
-const semantic = useSemanticStore()
 const tags = useTagsStore()
 const ui = useUiStore()
 
-/** 检索方式（第四阶段下半加语义）：关键词 / 按意思 */
-const mode = ref<'keyword' | 'semantic'>('keyword')
 
 /** 筛选条默认收起，需要时再展开（不挤占结果区域） */
 const filtersOpen = ref(false)
 
 onMounted(() => {
   void tags.load()
-  void semantic.refresh()
 })
-
-function switchMode(next: 'keyword' | 'semantic'): void {
-  mode.value = next
-  if (next === 'semantic') void semantic.refresh()
-}
-
-async function runSemantic(): Promise<void> {
-  await semantic.run()
-}
 
 const results = computed(() => search.results)
 const selectedCount = computed(() => search.selectedCount())
@@ -109,113 +95,52 @@ function weightLabel(hit: CueSearchHit): string {
     -->
     <header class="view-head">
       <h2 class="view-title">字幕检索</h2>
-      <span v-if="mode === 'keyword'" class="view-sub muted">
-        <template v-if="search.done">
+      <span class="view-sub muted">
+        <template v-if="search.error">检索失败</template>
+        <template v-else-if="search.done">
           命中 {{ search.total }}{{ search.totalCapped ? '+' : '' }} 条 · 已加载 {{ results.length }}
           <template v-if="search.scope !== 'all'"> · {{ scopeLabel }}</template>
           <template v-if="search.hasActiveFilters"> · 已筛选</template>
         </template>
-        <template v-else>搜整个素材库的字幕内容（跨视频 / 跨分P）</template>
+        <template v-else>在多个视频和分 P 中查找台词</template>
       </span>
-      <span v-else class="view-sub muted">按意思找：用一句话描述想要的内容</span>
       <span class="grow"></span>
       <button class="btn" @click="ui.setView('library')">返回素材库</button>
     </header>
 
     <header class="search-bar">
-      <!-- 检索方式：关键词（FTS5）/ 按意思（本地 Embedding） -->
-      <div class="mode-switch" role="tablist" aria-label="检索方式">
-        <button
-          class="mode-btn"
-          :class="{ on: mode === 'keyword' }"
-          role="tab"
-          :aria-selected="mode === 'keyword'"
-          title="全文检索：知道要找哪个词时最快最准"
-          @click="switchMode('keyword')"
-        >
-          关键词
-        </button>
-        <button
-          class="mode-btn"
-          :class="{ on: mode === 'semantic' }"
-          role="tab"
-          :aria-selected="mode === 'semantic'"
-          title="语义检索：按意思找（需要先下载模型并建索引）"
-          @click="switchMode('semantic')"
-        >
-          按意思
-        </button>
-      </div>
-
       <input
-        v-if="mode === 'keyword'"
         v-model="search.keyword"
         class="input grow"
         type="search"
-        placeholder="在整个字幕库里搜索（例如某个词、某句话）"
+        placeholder="输入关键词或一句台词"
         @keydown.enter.prevent="searchNow"
       />
-      <input
-        v-else
-        v-model="semantic.keyword"
-        class="input grow"
-        type="search"
-        placeholder="用一句话描述你想找的内容（例如：怎么把长视频切成短视频）"
-        @keydown.enter.prevent="runSemantic"
-      />
-
-      <select v-if="mode === 'keyword'" v-model="search.scope" class="input" style="width: 150px">
+      <select v-model="search.scope" class="input" style="width: 150px">
         <option value="all">全部字幕</option>
         <option value="video">仅当前视频</option>
         <option value="collection">仅当前分组</option>
       </select>
 
       <button
-        v-if="mode === 'keyword'"
         class="btn primary"
         :disabled="search.searching"
         @click="searchNow"
       >
         {{ search.searching ? '检索中…' : '检索' }}
       </button>
-      <button v-else class="btn primary" :disabled="semantic.searching" @click="runSemantic">
-        {{ semantic.searching ? '搜索中…' : '按意思搜' }}
-      </button>
-
       <button
-        v-if="mode === 'keyword'"
         class="btn"
         :class="{ primary: filtersOpen || search.hasActiveFilters }"
-        title="按标签 / 收藏 / 时间 / 时长筛选"
+        :aria-expanded="filtersOpen" title="按标签 / 收藏 / 时间 / 时长筛选"
         @click="filtersOpen = !filtersOpen"
       >
         筛选{{ search.hasActiveFilters ? ' ·' : '' }}
       </button>
     </header>
 
-    <!-- 语义模式的索引状态提示 -->
-    <div v-if="mode === 'semantic'" class="semantic-bar">
-      <template v-if="!semantic.status.modelReady">
-        <span class="muted">首次使用语义搜索，需要下载约 95 MB 的模型。下载完成后可在本机搜索。</span>
-        <button class="btn sm primary" @click="semantic.downloadModel()">下载模型</button>
-        <button class="btn sm" @click="ui.setView('settings')">查看设置</button>
-      </template>
-      <template v-else>
-        <span class="muted">
-          索引：{{ semantic.status.indexedChunks }} / {{ semantic.status.totalChunks }} 段
-          <template v-if="semantic.status.indexing">
-            · 正在建（{{ semantic.progress }}%）· {{ semantic.status.message }}
-          </template>
-        </span>
-        <button v-if="!semantic.status.indexing" class="btn sm" @click="semantic.startIndex()">
-          继续建索引
-        </button>
-        <button v-else class="btn sm" @click="semantic.stopIndex()">暂停</button>
-      </template>
-    </div>
-
     <!-- 高级筛选（第四阶段） -->
-    <div v-if="filtersOpen && mode === 'keyword'" class="search-filters">
+    <div v-if="filtersOpen" class="search-filters">
       <div class="filter-row">
         <span class="filter-label">标签</span>
         <div class="tag-picks">
@@ -279,8 +204,11 @@ function weightLabel(hit: CueSearchHit): string {
       </div>
     </div>
 
-    <div v-if="mode === 'keyword'" class="search-meta">
-      <template v-if="search.done">
+    <div class="search-meta">
+      <template v-if="search.error">
+        <span class="warn-text">检索失败：{{ search.error }}</span>
+      </template>
+      <template v-else-if="search.done">
         命中 <strong>{{ search.total }}{{ search.totalCapped ? '+' : '' }}</strong> 条
         <template v-if="search.results.length < search.total">
           · 已显示 <strong>{{ search.results.length }}</strong> 条
@@ -297,58 +225,13 @@ function weightLabel(hit: CueSearchHit): string {
       <template v-else>输入关键词后回车或点「检索」。检索范围默认是整个字幕库。</template>
     </div>
 
-    <!-- 语义模式：结果与说明 -->
-    <template v-if="mode === 'semantic'">
-      <div class="search-meta">
-        <template v-if="semantic.done">
-          按意思命中 <strong>{{ semantic.hits.length }}</strong> 段
-          <template v-if="semantic.partial">
-            · <span class="warn-text">索引还没建完（{{ semantic.status.indexedChunks }}/{{ semantic.status.totalChunks }}），结果可能不全</span>
-          </template>
-        </template>
-        <template v-else>
-          语义检索看的是**意思**而不是字面：搜「怎么剪短视频」也能命中完全不含这几个字的段落。
-          相似度是余弦值（0~1，越大越像）。
-        </template>
-      </div>
+    <!-- 检索失败时给出明确的重试入口，而不是把旧结果留在页面上 -->
+    <div v-if="search.error" class="search-error" role="alert">
+      <span class="grow">检索没有完成，下面不会再显示上一轮的结果。</span>
+      <button class="btn sm" :disabled="search.searching" @click="searchNow">重试</button>
+    </div>
 
-      <div class="search-list">
-        <div v-if="!semantic.hits.length" class="empty">
-          {{ semantic.done ? '没有相近的段落' : '输入一句话后回车或点「按意思搜」' }}
-        </div>
-        <div v-for="hit in semantic.hits" :key="`${hit.docId}:${hit.start}`" class="search-hit">
-          <div
-            class="hit-main"
-            role="button"
-            tabindex="0"
-            title="打开这条命中"
-            @click="semantic.jump(hit)"
-            @keydown.enter="semantic.jump(hit)"
-            @keydown.space.prevent="semantic.jump(hit)"
-          >
-            <div class="hit-text">
-              <span class="hit-badge" :title="`余弦相似度 ${hit.score}`">{{ hit.score.toFixed(3) }}</span>
-              {{ hit.text }}
-            </div>
-            <div class="hit-meta">
-              <span v-if="hit.uploaderName">{{ hit.uploaderName }}</span>
-              <span class="sep">·</span>
-              <span>{{ hit.videoTitle }}</span>
-              <span class="sep">·</span>
-              <span>P{{ hit.page }}</span>
-              <span class="sep">·</span>
-              <span>{{ formatTime(hit.start) }} → {{ formatTime(hit.end) }}</span>
-              <span v-if="hit.bvid" class="sep">·</span>
-              <span v-if="hit.bvid" class="muted">{{ hit.bvid }}</span>
-            </div>
-          </div>
-          <button class="btn sm" title="把这段加入切片任务" @click="semantic.enqueue(hit)">加入</button>
-        </div>
-      </div>
-    </template>
 
-    <!-- ------------------------------ 关键词模式 ------------------------------ -->
-    <template v-if="mode === 'keyword'">
       <!--
         结果工具条（3.9.0 移到结果区正上方）：
         它操作的是**下面的结果**，所以必须紧贴结果 —— 原来夹在筛选面板与列表之间，
@@ -377,7 +260,7 @@ function weightLabel(hit: CueSearchHit): string {
       </div>
 
     <div class="search-list">
-      <div v-if="!results.length" class="empty">
+      <div v-if="!results.length && !search.error" class="empty">
         {{ search.done ? '没有匹配的字幕' : '还没有检索结果' }}
       </div>
       <div
@@ -434,7 +317,6 @@ function weightLabel(hit: CueSearchHit): string {
         </button>
       </div>
       </div>
-    </template>
   </section>
 </template>
 
@@ -601,6 +483,18 @@ function weightLabel(hit: CueSearchHit): string {
 
 .warn-text {
   color: var(--danger);
+}
+
+.search-error {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-3);
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--hairline));
+  border-radius: var(--radius-sm, 8px);
+  background: var(--danger-soft);
+  font-size: var(--fs-sm);
 }
 
 .search-tools {

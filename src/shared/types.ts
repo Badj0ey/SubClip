@@ -210,7 +210,9 @@ export interface AppSettings {
    */
   videoAutoFollow: boolean
   /** 切片画质（B站 qn 值：16=360P 32=480P 64=720P 80=1080P 120=4K） */
+  preferNvenc: boolean
   sliceQuality: number
+  qualityPolicy: 'strict' | 'fallback' | 'highest'
   /** 切片并发下载数 */
   sliceConcurrency: number
   /**
@@ -253,7 +255,19 @@ export interface AppSettings {
    */
   bridgeToken: string
   /** B站 Cookie（拉取字幕需要登录态） */
+  browserSync: boolean
   biliCookie: string
+  /**
+   * 渲染进程可见的「密钥是否已保存」标记（只读，主进程填充）。
+   *
+   * `settings:get` 不再把解密后的 Cookie / API Key 交给页面：
+   * 页面只需要知道「有没有」，需要写入时再整体覆盖。
+   */
+  secretSet?: {
+    biliCookie: boolean
+    bridgeToken: boolean
+    aiOpenaiKey: boolean
+  }
 
   /* ------------------------- 语义检索（第四阶段下半） ------------------------- */
 

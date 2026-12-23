@@ -6,7 +6,7 @@
  */
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { app } from 'electron'
 import { loadSettings } from '../settings'
 import { subtitlesFilter } from './ass'
@@ -59,6 +59,8 @@ export function resolveFfmpeg(): string | null {
   const packaged = packagedFfmpegPath()
   if (packaged && existsSync(packaged)) return packaged
 
+  const development = join(app.getAppPath(), 'vendor', 'ffmpeg', EXE)
+  if (!app.isPackaged && existsSync(development)) return development
   return findInPath(EXE)
 }
 
@@ -69,13 +71,15 @@ export function runFfmpeg(
   opts: {
     onLog?: (line: string) => void
     signal?: AbortSignal
+    /** 工作目录（烧录字幕时设为 ASS 所在目录，滤镜里只用文件名，规避路径转义） */
+    cwd?: string
     /** 无输出多久判为卡死（毫秒），默认 10 分钟（ffmpeg 正常时持续刷统计行） */
     idleTimeoutMs?: number
   } = {}
 ): Promise<void> {
-  const { onLog, signal, idleTimeoutMs = 10 * 60_000 } = opts
+  const { onLog, signal, cwd, idleTimeoutMs = 10 * 60_000 } = opts
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { windowsHide: true })
+    const child = spawn(bin, args, { windowsHide: true, cwd })
     let tail = ''
 
     // 卡死兜底：ffmpeg 正常工作时会持续往 stderr 刷统计行；
@@ -143,11 +147,28 @@ export function runFfmpeg(
  * 用 concat demuxer + `-c copy`，要求各段编码参数一致（同一稿件的不同分P 通常一致）；
  * 若参数不一致导致失败，调用方可以回退到重编码。
  */
+export async function encodeVideo(
+  bin: string, args: string[], opts: Parameters<typeof runFfmpeg>[2] = {},
+  onFallback?: () => void
+): Promise<void> {
+  const marker = args.indexOf('libx264')
+  if (marker < 0 || !loadSettings().preferNvenc) return runFfmpeg(bin, args, opts)
+  const gpu = [...args]
+  gpu.splice(marker, 5, 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '20', '-b:v', '0')
+  try {
+    await runFfmpeg(bin, gpu, opts)
+  } catch (err) {
+    if (opts.signal?.aborted || !/nvenc|cuda|nvidia/i.test(String(err))) throw err
+    onFallback?.()
+    await runFfmpeg(bin, args, opts)
+  }
+}
+
 export async function concatVideos(
   ffmpeg: string,
   inputs: string[],
   output: string,
-  opts: { onLog?: (line: string) => void; signal?: AbortSignal; reencode?: boolean } = {}
+  opts: { onLog?: (line: string) => void; signal?: AbortSignal; reencode?: boolean; onFallback?: () => void } = {}
 ): Promise<void> {
   if (inputs.length < 2) throw new Error('拼接至少需要两个片段')
   const dir = dirname(output)
@@ -167,13 +188,15 @@ export async function concatVideos(
     : ['-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-y', output]
 
   try {
-    await runFfmpeg(ffmpeg, args, opts)
+    if (opts.reencode) await encodeVideo(ffmpeg, args, opts, opts.onFallback)
+    else await runFfmpeg(ffmpeg, args, opts)
   } finally {
     rmSync(listFile, { force: true })
   }
 }
 
 export interface CutOptions {
+  onFallback?: () => void
   ffmpeg: string
   /** 已下载好的视频分片文件（.m4s） */
   videoFile: string
@@ -221,20 +244,27 @@ export async function cutAndMux(opts: CutOptions): Promise<void> {
     await runFfmpeg(ffmpeg, ['-i', videoFile, '-c', 'copy', '-y', tempV], { onLog, signal })
     // 2. 视频：精确裁剪；烧录字幕时必须重编码（copy 只是复制原始画面）
     if (opts.assFile) {
-      await runFfmpeg(
+      /**
+       * 烧录字幕时把工作目录切到 ASS 所在目录，滤镜里只写文件名。
+       *
+       * ffmpeg 的滤镜参数转义对路径里的单引号几乎无解（实测 `\'`、`'\''`、`%27`
+       * 全部失败），而输出目录完全可能来自用户名（O'Brien）。用 cwd + 纯文件名
+       * 绕开整个转义问题；ASS 文件名由程序生成，不含引号与空格。
+       */
+      await encodeVideo(
         ffmpeg,
         [
           '-ss', ss(vSs),
           '-i', tempV,
           '-t', ss(vT),
-          '-vf', subtitlesFilter(opts.assFile, opts.fontsDir),
+          '-vf', subtitlesFilter(basename(opts.assFile), opts.fontsDir),
           '-c:v', 'libx264',
           '-preset', 'veryfast',
           '-crf', '20',
           '-pix_fmt', 'yuv420p',
           '-y', midV
         ],
-        { onLog, signal }
+        { onLog, signal, cwd: dirname(opts.assFile) }, opts.onFallback
       )
     } else {
       await runFfmpeg(

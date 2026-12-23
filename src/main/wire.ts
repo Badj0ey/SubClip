@@ -237,6 +237,7 @@ export function wireBridge(push: PushFn): void {
         const cookie = payload?.cookie?.trim()
         if (!cookie) return reject('插件未提供有效的登录凭证')
 
+        if (!loadSettings().browserSync) return reject('浏览器同步已关闭，请在桌面端设置中开启', { kept: true })
         const current = (loadSettings().biliCookie ?? '').trim()
         // 同一份登录身份重复同步（打开每个 B 站页面都会自动来一次）：不写盘、不推送，
         // 否则界面会被「已同步」提示反复打扰，而其实什么都没变。
@@ -276,6 +277,10 @@ export function wireBridge(push: PushFn): void {
 
         // 合并而不是覆盖：插件回退到 document.cookie 时会缺 HttpOnly 键（SESSDATA 等），
         // 直接覆盖等于把桌面端完整的登录态降级成匿名。
+        const latest = loadSettings()
+        if (!latest.browserSync || latest.biliCookie.trim() !== current) {
+          return reject('账号状态已改变，已取消同步', { kept: true })
+        }
         saveSettings({ biliCookie: mergeBiliCookie(current, cookie) })
         bridge.markCookieSynced(clientId, probe.state !== 'out')
 

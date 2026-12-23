@@ -1,21 +1,21 @@
 /* Theme tokens: change palettes here, not in individual views. */
 :root {
-  --bg: #f4f6fb;
+  --bg: #f5f6f8;
   --panel: #ffffff;
-  --panel-2: #eef2f9;
+  --panel-2: #edf0f4;
 
   --border: #e2e8f2;
   --border-strong: #cbd5e6;
   --hairline: #ebeff6;
 
-  --text: #1d2941;
-  --text-dim: #62718b;
+  --text: #182230;
+  --text-dim: #536174;
 
-  --accent: #4e5cd3;
+  --accent: #4358c8;
   --accent-hover: #3f4bc3;
   --accent-soft: #edf0ff;
   
-  --accent-solid: #4e5cd3;
+  --accent-solid: #4358c8;
 
   --danger: #cf4a5a;
   --danger-soft: #fff0f2;
@@ -29,7 +29,7 @@
   --row-hover: #f3f6fc;
   --row-active: #eaf0ff;
 
-  --radius: 16px;
+  --radius: 12px;
   --radius-sm: 10px;
   --radius-xs: 8px;
 
@@ -55,7 +55,7 @@
 
   --fs-xs: 11px;
   --fs-sm: 12px;
-  --fs-base: 13px;
+  --fs-base: 14px;
   --fs-md: 14px;
   --fs-lg: 17px;
   --fs-xl: 20px;
@@ -83,9 +83,9 @@
 }
 
 html[data-theme='dark'] {
-  --bg: #0e1625;
-  --panel: #152034;
-  --panel-2: #1e2b42;
+  --bg: #11151d;
+  --panel: #191f2a;
+  --panel-2: #242d3a;
 
   --border: #293951;
   --border-strong: #3c4e68;

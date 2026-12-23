@@ -23,33 +23,14 @@ import { useSubtitleStore } from '../stores/subtitle'
 import { useResourceStore } from '../stores/resource'
 import { useUiStore } from '../stores/ui'
 import { toast } from '../store'
-import RecommendView from './RecommendView.vue'
-import GraphView from './GraphView.vue'
 import TemplateView from './TemplateView.vue'
 import KitView from './KitView.vue'
 
 const clip = useClipStore()
-/**
- * 页签：`clips` 片段库 / `recommend` 素材推荐 / `graph` 知识图谱 / `template` 文案模板
- * （后三个都是第八阶段加的）。
- * 只存组件本地状态 —— 用户切走再回来应该看到「片段库」这个默认视图，
- * 而不是上次停在哪就一直停在哪（那会让人以为片段列表空了）。
- */
-const tab = ref<'clips' | 'recommend' | 'graph' | 'template' | 'kit'>('clips')
+const tab = ref<'clips' | 'template' | 'kit'>('clips')
 
-/**
- * 页签定义（3.10.0 起按**业务阶段**命名）。
- *
- * 重命名理由：
- * - 「推荐」→「**发现**」：旧名容易被读成「系统给我推荐」，
- *   而它实际是「按相似度从**你自己的库**里找出可以搭着用的素材」；
- * - 「知识图谱」→「**探索**」：图谱是实现手段，用户的问题是「这些内容什么关系」；
- * - 「文案模板」「发布素材包」保留原名 —— 它们本身就是用户要的东西，没有歧义。
- */
-const STAGE_TABS: Array<{ key: 'clips' | 'recommend' | 'graph' | 'template' | 'kit'; label: string; hint: string }> = [
+const STAGE_TABS: Array<{ key: 'clips' | 'template' | 'kit'; label: string; hint: string }> = [
   { key: 'clips', label: '片段库', hint: '你攒下来的片段：命名、标签、收藏、跳回原片' },
-  { key: 'recommend', label: '发现', hint: '从你的库里找出可以搭着用的相似素材' },
-  { key: 'graph', label: '探索', hint: '看内容之间的关系：主题、视频、观点' },
   { key: 'template', label: '文案模板', hint: '把片段信息填进标题 / 简介 / 标签的模板' },
   { key: 'kit', label: '素材包', hint: '为发布准备的一整套素材（清单 / 封面文案 / 成片）' }
 ]
@@ -209,6 +190,8 @@ async function jumpToSource(c: ClipTask): Promise<void> {
 }
 
 async function removeClip(c: ClipTask): Promise<void> {
+  // 片段删除不可撤销（没有回收站），和资源树里的删除一样必须先确认
+  if (!window.confirm(`删除片段「${c.name}」？\n删除后无法恢复，已加入剪辑任务的不受影响。`)) return
   await clip.remove(c.id)
   toast(`已删除片段「${c.name}」`, 'success')
 }
@@ -285,9 +268,7 @@ const sourceLabel: Record<ClipTask['source'], string> = {
       </button>
     </div>
 
-    <RecommendView v-if="tab === 'recommend'" />
-    <GraphView v-else-if="tab === 'graph'" />
-    <TemplateView v-else-if="tab === 'template'" @carried="tab = 'kit'" />
+    <TemplateView v-if="tab === 'template'" @carried="tab = 'kit'" />
     <KitView v-else-if="tab === 'kit'" />
 
     <template v-else>
