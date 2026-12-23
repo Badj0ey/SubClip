@@ -944,8 +944,16 @@ function migrateClipsToExportJobs(): void {
         .get(name)
     )
 
-  const jobs = handle.prepare('select count(*) as n from export_jobs').get() as { n: number }
-  if (jobs.n > 0) return
+  /**
+   * 幂等键不能是「export_jobs 是否为空」：
+   * 用户清空待处理队列后表就空了，下次启动 `clips` 里的片段会被重新迁成 pending，
+   * 于是「我明明清空了队列，重启又冒出来」。
+   * 用 graph_meta 里的一次性标记，迁完就再也不跑。
+   */
+  const marked = handle
+    .prepare("select value from graph_meta where key = 'migrate:clips_to_jobs'")
+    .get()
+  if (marked) return
 
   const hasLegacyHistory = tableExists('slice_history')
   const clips = handle
@@ -960,8 +968,14 @@ function migrateClipsToExportJobs(): void {
     segments: string | null
     created_at: number
   }>
-  // 全新库（既没有片段也没有老历史）：无事可做，也不必建空表
-  if (!clips.length && !hasLegacyHistory) return
+  // 全新库（既没有片段也没有老历史）：无事可做，但也要落标记，
+  // 否则用户之后导入的片段会在下次启动时被误当成「老队列」自动排进导出任务
+  if (!clips.length && !hasLegacyHistory) {
+    handle
+      .prepare("insert or replace into graph_meta (key, value) values ('migrate:clips_to_jobs', ?)")
+      .run(String(Date.now()))
+    return
+  }
 
   const insert = handle.prepare(
     `insert into export_jobs
@@ -1039,6 +1053,9 @@ function migrateClipsToExportJobs(): void {
     if (hasColumnOf('clips', 'sort_order')) {
       handle.exec('alter table clips drop column sort_order')
     }
+    handle
+      .prepare("insert or replace into graph_meta (key, value) values ('migrate:clips_to_jobs', ?)")
+      .run(String(Date.now()))
   })
   console.log(`[db] 已迁移导出任务：${clips.length} 条待处理 + 历史若干`)
 }
@@ -1344,15 +1361,29 @@ export function clearAllData(): number {
   withTransaction(() => {
     // 顺序无关紧要（有外键级联），但显式清一遍更直观。
     // tags 必须一起清 —— 否则「清空数据」后资源树里还挂着一个空的「标签」分组。
+    // 其余派生表（任务队列、AI 分析、图谱、语义向量）也必须清：
+    // 留着它们会出现「素材已清空，但任务列表 / 图谱里还挂着旧数据」。
+    handle.exec('delete from clip_tags')
     handle.exec('delete from clips')
     handle.exec('delete from cue_search')
     handle.exec('delete from cues')
     handle.exec('delete from docs')
     handle.exec('delete from video_tags')
+    handle.exec('delete from video_topics')
+    handle.exec('delete from video_creators')
     handle.exec('delete from tags')
+    handle.exec('delete from topics')
+    handle.exec('delete from creators')
     handle.exec('delete from videos')
     handle.exec('delete from collections')
     handle.exec('delete from uploaders')
+    handle.exec('delete from export_jobs')
+    handle.exec('delete from analysis')
+    handle.exec('delete from viewpoints')
+    handle.exec('delete from semantic_chunks')
+    handle.exec('delete from semantic_vectors')
+    handle.exec('delete from graph_meta')
+    // 迁移标记跟着 graph_meta 一起没了：下次启动会把「无片段」重新标记一遍，不会重排任务
   })
   return before.uploaders + before.videos + before.docs + before.clips
 }
@@ -1577,13 +1608,16 @@ export function searchCuesPage(
 
   // 命中判定放宽到「标题 / 文件名」后，命中行数可能非常大（按标题搜会命中该视频的每一条字幕），
   // 所以统计到 CAP 就停手，并把这件事告诉调用方（totalCapped）。
+  // SQL 的 LIKE 对 ASCII 本来就不区分大小写，这里也必须保持一致，
+  // 否则搜 "abc" 时 SQL 命中了标题含 "ABC" 的行，却被 JS 过滤掉。
+  const needle = kw.toLocaleLowerCase()
   const filtered = forceLike
     ? rows
     : rows.filter(
         (r) =>
-          String(r.text).includes(kw) ||
-          String(r.videoTitle).includes(kw) ||
-          String(r.filename).includes(kw)
+          String(r.text).toLocaleLowerCase().includes(needle) ||
+          String(r.videoTitle).toLocaleLowerCase().includes(needle) ||
+          String(r.filename).toLocaleLowerCase().includes(needle)
       )
 
   const totalCapped = filtered.length > CUE_SEARCH_COUNT_CAP
@@ -2745,6 +2779,22 @@ export function enqueueExportJobsFromClips(clipIds: number[]): number {
     .prepare('select * from clips where id in (' + clipIds.map(() => '?').join(',') + ')')
     .all(...clipIds) as unknown as ClipRow[]
   if (!all.length) return 0
+  /**
+   * 注释说了「已被排过的片段不会重复排队」，但以前只按片段 id 取数据就直接插入，
+   * 同一个片段点两次「加入剪辑任务」会得到两条队列项、切两遍同样的视频。
+   * 这里把仍在排队/运行中的片段排除掉；已完成或失败的不算，允许重跑。
+   */
+  const busy = new Set(
+    (
+      handle
+        .prepare(
+          "select distinct clip_id from export_jobs where state in ('pending', 'running') and clip_id is not null"
+        )
+        .all() as Array<{ clip_id: number }>
+    ).map((r) => Number(r.clip_id))
+  )
+  const pending = all.filter((c) => !busy.has(Number(c.id)))
+  if (!pending.length) return 0
   const next =
     Number(
       (
@@ -2760,7 +2810,7 @@ export function enqueueExportJobsFromClips(clipIds: number[]): number {
   )
   const now = Date.now()
   return withTransaction(() => {
-    all.forEach((c, i) => {
+    pending.forEach((c, i) => {
       ins.run(
         c.id,
         c.bvid,
@@ -2773,7 +2823,7 @@ export function enqueueExportJobsFromClips(clipIds: number[]): number {
         now
       )
     })
-    return all.length
+    return pending.length
   })
 }
 
@@ -2800,6 +2850,22 @@ export function clearPendingExportJobs(): void {
 /** 清空全部任务记录（含历史） */
 export function clearExportJobs(): void {
   requireDb().prepare('delete from export_jobs').run()
+}
+
+/**
+ * 启动时收敛「上次被强杀」的任务。
+ *
+ * 进程被结束（任务管理器 / 断电）时引擎没有机会回写状态，
+ * 这些任务会永远停在 running：界面上一直显示进行中，用户既不能重试也取消不了。
+ * 启动时统一改成 failed 并给出可读原因，让用户能直接重试。
+ */
+export function recoverInterruptedJobs(): number {
+  const result = requireDb()
+    .prepare(
+      "update export_jobs set state = 'failed', progress = 0, message = ?, finished_at = ? where state = 'running'"
+    )
+    .run('应用上次退出时任务被中断，请重试', Date.now())
+  return Number(result.changes ?? 0)
 }
 
 /** 更新任务状态（执行过程中由引擎调用） */

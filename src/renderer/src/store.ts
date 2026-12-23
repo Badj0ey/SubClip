@@ -41,8 +41,6 @@ import { useResourceStore } from './stores/resource'
 import { useSubtitleStore } from './stores/subtitle'
 import { useClipStore } from './stores/clip'
 import { useSearchStore } from './stores/search'
-import { useSemanticStore } from './stores/semantic'
-import { useAiStore } from './stores/ai'
 import { setupIpcEvents, setupBusWiring } from './stores/ipcEvents'
 import { hitKey } from './stores/search'
 
@@ -53,8 +51,6 @@ type Stores = {
   subtitle: ReturnType<typeof useSubtitleStore>
   clip: ReturnType<typeof useClipStore>
   search: ReturnType<typeof useSearchStore>
-  semantic: ReturnType<typeof useSemanticStore>
-  ai: ReturnType<typeof useAiStore>
 }
 
 /** 惰性取全部 store（Pinia 未装时会抛出，提示信息足够明确） */
@@ -70,8 +66,6 @@ function stores(): Stores {
         subtitle: useSubtitleStore(),
         clip: useClipStore(),
         search: useSearchStore(),
-        semantic: useSemanticStore(),
-        ai: useAiStore()
       }
     } catch (err) {
       throw new Error(
@@ -302,10 +296,6 @@ export async function initApp(): Promise<void> {
   await s.clip.loadHistory()
   await loadBridgeStatus()
   await s.clip.refreshCheck()
-  // AI 状态（第六阶段）：启动时探一次，右侧面板才能正确显示「已连接 / 未启用」。
-  // 不 await：探测要打网络，失败也不该拖慢启动。
-  void s.ai.probe()
-  void s.semantic.refresh()
 }
 
 /* ------------------------------ 浏览器插件通信 ----------------------------- */
@@ -396,6 +386,10 @@ export function moveCursor(delta: number, extend = false): void {
 
 export function registerScroller(fn: ((index: number) => void) | null): void {
   stores().subtitle.registerScroller(fn)
+}
+
+export function registerEditFlusher(fn: (() => Promise<void>) | null): void {
+  stores().subtitle.registerEditFlusher(fn)
 }
 
 export function scrollToCursor(): void {

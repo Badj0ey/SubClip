@@ -118,14 +118,22 @@ async function compose(): Promise<void> {
     }
     detachCompose()
   })
-  const res = await window.api.composeRun({
-    clipIds: selectedIds.value,
-    title: title.value.trim() || clip.clips[0]?.name || '成片'
-  })
+  let res: { ok: boolean; message?: string }
+  try {
+    res = await window.api.composeRun({
+      clipIds: selectedIds.value,
+      title: title.value.trim() || clip.clips[0]?.name || '成片'
+    })
+  } catch (err) {
+    res = { ok: false, message: (err as Error)?.message || '无法开始合成' }
+  }
   if (!res.ok) {
+    // 连启动都没成功时不会有 compose:done 事件，必须在这里收尾，
+    // 否则 composing 永远是 true，按钮全部禁用且没法再试。
     composing.value = false
     detachCompose()
-    ui.showToast(res.message || '无法开始合成', 'error')
+    composeMessage.value = res.message || '无法开始合成'
+    ui.showToast(res.message || '无法开始合成', 'error', 6000)
   }
 }
 

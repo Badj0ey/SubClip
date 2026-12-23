@@ -287,6 +287,31 @@ async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> 
 }
 
 async function runPlayInfoTests(): Promise<void> {
+  await checkAsync('登录后普通接口仅有 480P 时核对 WBI，并使用实际高清流', async () => {
+    const real = globalThis.fetch
+    const requests: string[] = []
+    try {
+      globalThis.fetch = async (url, options) => {
+        assert.equal(new Headers(options?.headers).get('Cookie'), 'SESSDATA=test')
+        const path = new URL(String(url)).pathname
+        requests.push(path)
+        if (path.endsWith('/nav')) return Response.json({ code: 0, data: {
+          wbi_img: { img_url: 'a'.repeat(32), sub_url: 'b'.repeat(32) }
+        } })
+        return Response.json(playurlPayload({
+          streams: path.includes('/wbi/') ? [dashVideo(80), dashVideo(32)] : [dashVideo(32)],
+          acceptQuality: [112, 80, 32]
+        }))
+      }
+      const play = await getPlayInfo('BV1xx411c7mD', 1, 'SESSDATA=test', 80)
+      assert.equal(play.quality, 80)
+      assert.deepEqual(play.available, [80, 32])
+      assert.ok(requests.includes('/x/player/wbi/playurl'))
+    } finally {
+      globalThis.fetch = real
+    }
+  })
+
   // 实测（2026-11-09，BV1GJ411x7h7）：未登录要 1080P 时接口回 data.quality=64、
   // accept_quality 含 112，但 dash 里只有 480P/360P。选流必须看实际流。
   {

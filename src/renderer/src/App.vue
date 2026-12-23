@@ -21,6 +21,8 @@ import ClipsView from './components/ClipsView.vue'
 import DashboardView from './components/DashboardView.vue'
 import VideoPreview from './components/VideoPreview.vue'
 import ClipJobsView from './components/ClipJobsView.vue'
+import StudioView from './components/StudioView.vue'
+import ConnectDesk from './components/ConnectDesk.vue'
 import AppNav from './components/AppNav.vue'
 import UiIcon from './components/UiIcon.vue'
 import CommandPalette from './components/CommandPalette.vue'
@@ -148,7 +150,7 @@ function onSystemTheme(): void {
 }
 
 function onKey(e: KeyboardEvent): void {
-  if (showPalette.value || document.querySelector('.mask')) return
+  if (document.querySelector('dialog[open]') || showPalette.value || document.querySelector('.mask')) return
   // Global commands work while typing, unlike subtitle-row shortcuts.
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
     e.preventDefault()
@@ -166,6 +168,10 @@ function onKey(e: KeyboardEvent): void {
     ui.setView(ui.view === 'search' ? 'library' : 'search')
     return
   }
+  // 焦点在按钮 / 链接上时，回车和空格属于「激活当前控件」，不能再被全局快捷键
+  // 抢走（否则键盘用户按 Enter 会去勾选字幕而不是点按钮，WCAG 2.1.1）。
+  const onControl = (el as HTMLElement | null)?.closest?.('button,a[href],[role="button"]')
+  if (onControl && !e.ctrlKey && !e.metaKey && !e.altKey) return
   if (typing) {
     if (action === 'clearSelection' && el?.id === 'search-input') {
       const input = el as HTMLInputElement
@@ -204,13 +210,13 @@ function onImported(): void {
 </script>
 
 <template>
-  <div class="app">
+  <div class="app" :data-view="ui.view">
     <header class="topbar">
       <button class="brand" type="button" title="返回工作台" @click="ui.setView('home')">
         <span class="brand-mark" aria-hidden="true"><span class="brand-wave"><i></i><i></i><i></i><i></i></span></span>
         <span class="brand-copy"><strong>字幕剪</strong><small>SUBCLIP STUDIO</small></span>
       </button>
-      <span class="topbar-divider" aria-hidden="true"></span>
+
       <AppNav />
       <span class="grow"></span>
       <button class="topbar-command" type="button" title="快捷操作 (Ctrl+K)" @click="showPalette = true">
@@ -218,9 +224,7 @@ function onImported(): void {
         <span>快速操作</span><kbd>Ctrl K</kbd>
       </button>
       <div class="topbar-actions">
-        <span class="connection-status" :class="{ online: ui.pluginOnline }" :title="ui.pluginTitle">
-          <span class="connection-dot"></span><span class="connection-label">{{ ui.pluginOnline ? '插件已连接' : '插件未连接' }}</span>
-        </span>
+        <ConnectDesk v-if="state.settings" />
         <button class="btn header-import" type="button" title="导入本地 SRT / VTT / TXT" @click="showImport = true">
           <UiIcon name="upload" :size="16" /><span>导入</span>
         </button>
@@ -269,6 +273,7 @@ function onImported(): void {
         <ClipPanel />
       </template>
       <DashboardView v-else-if="ui.view === 'home'" @import="showImport = true" @pull="showPull = true" />
+      <StudioView v-else-if="ui.view === 'studio'" />
       <ClipsView v-else-if="ui.view === 'clips'" />
       <ClipJobsView v-else-if="ui.view === 'clipjobs'" />
       <SearchView v-else-if="ui.view === 'search'" />

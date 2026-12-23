@@ -2,7 +2,7 @@
 // @name         字幕剪 SubClip · B站桥接
 // @name:en      SubClip Bilibili Bridge
 // @namespace    https://github.com/Badj0ey/SubClip
-// @version      3.18.9
+// @version      4.0.0
 // @description  在 B 站页面左下角识别视频，把页面信息、登录态与字幕同步给「字幕剪」桌面端
 // @author       Badj0ey
 // @homepageURL  https://github.com/Badj0ey/SubClip
@@ -1143,6 +1143,22 @@
   }
 
   function onHelloAck(message) {
+    /**
+     * 先验明正身：本地端口上可能跑着别的程序（甚至恶意程序）。
+     * 不校验 server 就直接把 Cookie 同步过去，等于把 SESSDATA 交给任意监听者。
+     */
+    if (String(message.server || '') !== 'subclip') {
+      state.auth = 'bad'
+      state.blockReconnect = true
+      if (state.helloWatchdog) {
+        clearTimeout(state.helloWatchdog)
+        state.helloWatchdog = 0
+      }
+      setStatus('error', '该端口上的服务不是 SubClip，已断开（请检查端口是否被其它程序占用）')
+      closeSocket()
+      return
+    }
+
     state.helloAcks++
     state.serverVersion = String(message.version || '')
     state.serverProtocol = Number(message.protocol) || null
@@ -1150,6 +1166,10 @@
 
     if (message.rejected) {
       state.blockReconnect = true
+      if (state.helloWatchdog) {
+        clearTimeout(state.helloWatchdog)
+        state.helloWatchdog = 0
+      }
       setStatus('rejected', '桌面端拒绝了该来源，请升级到与脚本匹配的桌面端版本')
       return
     }
@@ -1168,6 +1188,10 @@
     if (message.tokenRequired && !state.token) {
       state.auth = 'bad'
       state.blockReconnect = true
+      if (state.helloWatchdog) {
+        clearTimeout(state.helloWatchdog)
+        state.helloWatchdog = 0
+      }
       setStatus('token', '桌面端已设置配对令牌，请在「连接设置」里填写')
       els.settings.open = true
       return
@@ -1179,8 +1203,13 @@
       if (state.helloWatchdog) clearTimeout(state.helloWatchdog)
       state.helloWatchdog = setTimeout(() => {
         // 第二个 ack 迟迟不来（旧版桌面端或偶发丢包）：能力已协商过，按已连接处理，
-        // 避免永远停在「正在确认连接」
-        if (state.ws && state.helloAcks >= 1 && state.compatible && state.auth !== 'ok') {
+        // 避免永远停在「正在确认连接」。但**不能**把明确失败（bad）翻成 ok。
+        if (
+          state.ws &&
+          state.helloAcks >= 1 &&
+          state.compatible &&
+          state.auth === 'auth'
+        ) {
           state.auth = 'ok'
           state.blockReconnect = false
           setStatus('online', state.serverVersion ? `桌面端 v${state.serverVersion}` : '')
@@ -1206,6 +1235,11 @@
     if (/令牌/.test(text)) {
       state.auth = 'bad'
       state.blockReconnect = true
+      // 不清掉看门狗的话，4 秒后它会把 auth 又翻回 ok，界面在「已连接/需要令牌」之间跳
+      if (state.helloWatchdog) {
+        clearTimeout(state.helloWatchdog)
+        state.helloWatchdog = 0
+      }
       setStatus('token', text)
       els.settings.open = true
       return

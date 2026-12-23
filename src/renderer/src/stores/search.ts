@@ -25,11 +25,20 @@ export function hitKey(hit: CueSearchHit): string {
   return `${hit.docId}:${hit.index}`
 }
 
+/** 把 IPC 抛出的异常整理成一句可读文案（去掉 Electron 的调用前缀） */
+function errorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '')
+  const text = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').trim()
+  return text || '未知错误'
+}
+
 /**
  * 检索请求序号（模块级，不进响应式）：每次发起检索都自增，
  * 结果返回时序号不匹配说明有更新的检索在跑，丢弃本次结果防乱序覆盖。
  */
 let searchSeq = 0
+type LibraryQuery = Parameters<typeof window.api.searchLibrary>[0]
+let committedQuery: LibraryQuery | null = null
 
 /**
  * 高级筛选（第四阶段）。
@@ -105,6 +114,8 @@ export const useSearchStore = defineStore('search', {
     searching: false,
     /** 是否已经搜过一次（用于区分「还没搜」和「没结果」） */
     done: false,
+    /** 最近一次检索的失败原因；非空时界面显示错误条，不能把旧结果冒充成新结果 */
+    error: '',
     /** 加入切片任务时的备注前缀 */
     notePrefix: '检索'
   }),
@@ -163,7 +174,7 @@ export const useSearchStore = defineStore('search', {
         q.collectionId = sub.video.collectionId
       }
       const f = this.filters
-      if (f.tagIds.length) q.tagIds = f.tagIds
+      if (f.tagIds.length) q.tagIds = [...f.tagIds]
       if (f.favoriteOnly) q.favoriteOnly = true
       const from = dayStart(f.createdFrom)
       const to = dayEnd(f.createdTo)
@@ -186,9 +197,12 @@ export const useSearchStore = defineStore('search', {
       }
       const seq = ++searchSeq
       this.searching = true
+      this.error = ''
       try {
-        const page = await window.api.searchLibrary(this.buildQuery(0))
+        const query = this.buildQuery(0)
+        const page = await window.api.searchLibrary(query)
         if (seq !== searchSeq) return // 期间又发起过新检索，丢弃本次结果
+        committedQuery = query
         this.results = page.hits
         this.total = page.total
         this.totalCapped = Boolean(page.totalCapped)
@@ -196,6 +210,20 @@ export const useSearchStore = defineStore('search', {
         this.page = 0
         this.selected = new Set<string>()
         this.done = true
+      } catch (err) {
+        if (seq !== searchSeq) return
+        // 失败时清空上一轮结果：否则界面会显示「新关键词 + 旧结果」，用户还会
+        // 据此把错误的片段加入切片任务。committedQuery 一并清掉，防止「加载更多」
+        // 继续拉旧查询的下一页。
+        committedQuery = null
+        this.results = []
+        this.total = 0
+        this.totalCapped = false
+        this.hasMore = false
+        this.page = 0
+        this.selected = new Set<string>()
+        this.done = true
+        this.error = errorMessage(err)
       } finally {
         if (seq === searchSeq) this.searching = false
       }
@@ -203,12 +231,14 @@ export const useSearchStore = defineStore('search', {
 
     /** 加载下一页并追加（「加载更多」按钮） */
     async loadMore(): Promise<void> {
-      if (!this.hasMore || this.searching) return
+      if (!this.hasMore || this.searching || !committedQuery) return
+      const query = committedQuery
       const seq = ++searchSeq
       this.searching = true
+      this.error = ''
       try {
         const next = this.page + 1
-        const page = await window.api.searchLibrary(this.buildQuery(next * SEARCH_PAGE_SIZE))
+        const page = await window.api.searchLibrary({ ...query, offset: next * SEARCH_PAGE_SIZE })
         if (seq !== searchSeq) return // 期间发起过新检索，丢弃本次结果
         // 去重后追加（排序稳定，理论上不会重复，但不去重一旦重复就是难以察觉的脏数据）
         const seen = new Set(this.results.map(hitKey))
@@ -217,6 +247,8 @@ export const useSearchStore = defineStore('search', {
         this.totalCapped = Boolean(page.totalCapped)
         this.hasMore = page.hasMore
         this.page = next
+      } catch (err) {
+        if (seq === searchSeq) this.error = errorMessage(err)
       } finally {
         if (seq === searchSeq) this.searching = false
       }

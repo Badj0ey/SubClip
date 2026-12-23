@@ -2,6 +2,7 @@
  * 主进程 IPC 注册中心（薄封装）。
  * 业务逻辑位于 services.ts，渲染进程通过 preload 暴露的 window.api 调用。
  */
+import { loginWithBili } from './loginWindow'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron'
 import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { existsSync, rmSync, copyFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
@@ -36,7 +37,7 @@ import { renderNameTemplate } from '@shared/naming'
 import { generateClipTitle } from '@shared/clipTitle'
 import { parseClipTasksJson, serializeClipTasks } from './clipIO'
 import * as db from './db'
-import { decodeBuffer, parseSrt, replaceInCues, shiftCues, toPlainText, toSrt, toVtt } from './srt'
+import { joinSubtitleTracks, decodeBuffer, parseSrt, replaceInCues, shiftCues, toPlainText, toSrt, toVtt } from './srt'
 import {
   exportSlice,
   hasSubtitles,
@@ -50,26 +51,16 @@ import {
   type ImportSrtResult,
   type PullProgress
 } from './services'
-import { loadSettings, saveSettings } from './settings'
+import { loadSettings, maskSettings, saveSettings } from './settings'
 import { readFile, writeFile } from 'node:fs/promises'
 import { resolveFfmpeg } from './slice/ffmpeg'
 import { sanitizeFileName } from './slice/filename'
 import { parseFontFamily } from './slice/fontName'
 import type { BurnCue } from './slice/ass'
 import { closeAllSessions, openMediaSession, type MediaSession } from './media'
-import * as embed from './embed/engine'
-import * as ai from './ai/provider'
 import { composeMovie, type ComposeProgress, type ComposeResult } from './compose'
 import { buildPublishKit, safeKitName } from '@shared/publishKit'
 import { buildKitData, uniqueDir, type PublishKitData } from './publishKit'
-import { buildGraph, cancelGraph, graphStatus } from './graph'
-import {
-  inspectVideoVectors,
-  recommendHighlights,
-  recommendTwins,
-  recommendTypical,
-  similarityStats
-} from './recommend'
 
 /**
  * 把要交给 AI 分析的字幕文本收集起来。
@@ -106,6 +97,17 @@ import { runSliceTasks, type SliceProgress, type SliceTaskInput } from './slice/
 let sliceAbort: AbortController | null = null
 /** 成片拼接的取消句柄（与切片分开：两者可以各自独立取消） */
 let composeAbort: AbortController | null = null
+
+/**
+ * 应用退出前中止所有长任务。
+ *
+ * 只 abort 不等待：ffmpeg 收到 abort 后会 kill 子进程，引擎的 catch/finally
+ * 负责删掉半截输出；主进程退出前留了一段缓冲时间（见 index.ts before-quit）。
+ */
+export function abortRunningTasks(): void {
+  sliceAbort?.abort()
+  composeAbort?.abort()
+}
 
 /** 用户脚本的可能位置（开发态在工程里，打包后在 resources 下） */
 function userscriptCandidates(): string[] {
@@ -461,6 +463,14 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
 
   /* --------------------------------- B站字幕 -------------------------------- */
 
+  ipcMain.handle('bili:scan', async (event) => {
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!owner) throw new Error('无法打开登录窗口')
+    const result = await loginWithBili(owner)
+    if (result.ok) closeAllSessions()
+    return result
+  })
+
   ipcMain.handle('bili:loginStatus', async () => {
     const cookie = loadSettings().biliCookie
     if (!cookie.trim()) return { loggedIn: false, unknown: false }
@@ -470,6 +480,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     return {
       loggedIn: probe.state === 'in',
       unknown: probe.state === 'unknown',
+      uid: probe.uid,
       name: probe.name,
       avatar: probe.avatar
     }
@@ -788,6 +799,32 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   })
 
   /** 待处理队列（剪辑任务页「待处理」） */
+  ipcMain.handle('jobs:srt', async (_event, id?: number) => {
+    const tasks: SliceTaskInput[] = db.listExportJobs('pending')
+      .filter(job => id === undefined || job.id === id)
+      .map(job => ({ ...job, clipId: job.clipId ?? undefined }))
+    if (!tasks.length) throw new Error('待处理队列已改变，请刷新')
+    attachSubtitleSegments(tasks)
+    const cues = joinSubtitleTracks(tasks.flatMap(task => {
+      const segments = task.segments && task.segments.length > 1 ? task.segments : [task]
+      return segments.map((seg, i) => ({
+        duration: seg.end - seg.start,
+        cues: task.subtitleSegments?.[i] ?? []
+      }))
+    }))
+    if (!cues.length) throw new Error('这些片段没有可导出的字幕，请检查源字幕是否存在')
+    const name = tasks.length === 1 ? sanitizeFileName(tasks[0].note || '片段') : '队列合并字幕'
+    const opts: SaveDialogOptions = {
+      title: '导出 SRT 字幕', defaultPath: join(app.getPath('documents'), name + '.srt'),
+      filters: [{ name: 'SRT', extensions: ['srt'] }]
+    }
+    const win = getWindow()
+    const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+    if (res.canceled || !res.filePath) return 0
+    await writeFile(res.filePath, toSrt(cues), 'utf8')
+    return cues.length
+  })
+
   ipcMain.handle('jobs:listPending', () => db.listExportJobs('pending'))
   /** 全部任务（含历史；剪辑任务页「已完成」） */
   ipcMain.handle('jobs:listAll', () => db.listExportJobs())
@@ -967,10 +1004,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
 
   /* --------------------------------- 设置 ---------------------------------- */
 
-  ipcMain.handle('settings:get', () => loadSettings())
+  ipcMain.handle('settings:get', () => maskSettings(loadSettings()))
   ipcMain.handle('settings:save', (_e, patch: Partial<AppSettings>) => {
     const before = loadSettings()
     const after = saveSettings(patch)
+    if (before.biliCookie !== after.biliCookie) closeAllSessions()
     // 端口或配对令牌变化时都要重启本地服务（令牌要重新装到服务上）
     const portChanged = patch.port !== undefined && Number(patch.port) !== before.port
     const tokenChanged =
@@ -979,7 +1017,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
       bridge.configure({ token: after.bridgeToken })
       bridge.start(after.port)
     }
-    return after
+    return maskSettings(after)
   })
 
   /* ---------------------------- 浏览器用户脚本通信服务 ---------------------------- */
@@ -1068,20 +1106,46 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
           }
         }
         if (legacy.length) db.recordSliceHistory(legacy)
+        /**
+         * 取消失败时引擎会 `break`，排在后面的任务不会产生 entry。
+         * 不回写它们就会永远停在「进行中」，既不能重试也看不出发生了什么。
+         */
+        const handled = new Set(result.entries.map((e) => e.index))
+        for (let i = 0; i < tasks.length; i++) {
+          if (handled.has(i) || !tasks[i].jobId) continue
+          db.updateExportJobState(tasks[i].jobId!, {
+            state: controller.signal.aborted ? 'canceled' : 'failed',
+            progress: 0,
+            message: controller.signal.aborted ? '已取消' : '未执行'
+          })
+        }
       } catch {
         /* 历史写不进去不该让切片结果本身失败 */
       }
       return { ok: true, data: result }
     } catch (err) {
-      return { ok: false, message: (err as Error).message }
+      // 引擎在产出任何 entry 之前就失败（缺 ffmpeg、输出目录不可写等）：
+      // 必须把已标成 running 的任务改回 failed，否则它们永久卡在进行中。
+      const message = (err as Error).message
+      for (const t of tasks) {
+        if (!t.jobId) continue
+        try {
+          db.updateExportJobState(t.jobId, { state: 'failed', progress: 0, message })
+        } catch {
+          /* 单条回写失败不影响其它任务 */
+        }
+      }
+      return { ok: false, message }
     } finally {
-      sliceAbort = null
+      // 只清理自己：取消后立刻重开时，老一辈的 finally 不能把新任务的 controller 抹掉
+      if (sliceAbort === controller) sliceAbort = null
     }
   })
 
   ipcMain.handle('slice:cancel', () => {
+    // 只发取消信号，不提前清空：清空会让「取消 → 立刻重开」绕过互斥，
+    // 两个批次同时写同一个输出目录。清理由对应 run 的 finally 负责。
     sliceAbort?.abort()
-    sliceAbort = null
     return true
   })
 
@@ -1187,285 +1251,6 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     db.setVideoTags(payload.videoId, payload.tagIds ?? [])
     return db.buildTree()
   })
-
-  /* ------------------------------ 语义检索（第四阶段下半） ----------------------------- */
-
-  ipcMain.handle('semantic:status', (): SemanticStatus => embed.status())
-
-  /** 下载模型（阻塞式，返回结果；进度通过 semantic:status 轮询） */
-  ipcMain.handle('semantic:download', async (): Promise<OpResult<{ message: string }>> => {
-    const res = await embed.downloadModelForApp()
-    return { ok: res.ok, message: res.message, data: { message: res.message } }
-  })
-
-  ipcMain.handle('semantic:deleteModel', () => {
-    embed.deleteModel()
-    return embed.status()
-  })
-
-  /** 开始 / 继续建索引（后台跑，用 semantic:status 看进度） */
-  ipcMain.handle('semantic:index', (): SemanticStatus => {
-    void embed.startIndexing()
-    return embed.status()
-  })
-
-  ipcMain.handle('semantic:stopIndex', (): SemanticStatus => {
-    embed.stopIndexing()
-    return embed.status()
-  })
-
-  /** 清空全部语义索引（改了模型或觉得结果不对时重建） */
-  ipcMain.handle('semantic:clearIndex', (): SemanticStatus => {
-    db.clearAllChunks()
-    return embed.status()
-  })
-
-  /** 语义搜索：按意思找（与 FTS5 的关键词搜索互补） */
-  ipcMain.handle(
-    'semantic:search',
-    async (_e, payload: { keyword: string; limit?: number }): Promise<OpResult<SemanticSearchResult>> => {
-      try {
-        const data = await embed.semanticSearch(payload?.keyword ?? '', payload?.limit ?? 50)
-        return { ok: true, data }
-      } catch (err) {
-        return { ok: false, message: (err as Error).message }
-      }
-    }
-  )
-
-  /** 模型缓存目录（设置页展示 + 手动放置模型文件用） */
-  ipcMain.handle('semantic:modelPath', () => embed.modelPath())
-
-  /* ------------------------------ AI 能力层（第六阶段） ----------------------------- */
-
-  /** 探测 AI 后端是否可用（关掉时也返回明确原因，不会抛错） */
-  ipcMain.handle('ai:status', (): Promise<AiStatus> => ai.probeAi())
-
-  /**
-   * 生成摘要 / 标签建议。
-   * 结果写入 `analysis` 表（第三阶段就建好了），下次直接读，不重复烧 token。
-   */
-  ipcMain.handle(
-    'ai:summary',
-    async (
-      _e,
-      payload: { targetType: 'video' | 'doc'; targetId: number; title?: string }
-    ): Promise<OpResult<AiResult>> => {
-      try {
-        const text = gatherText(payload.targetType, payload.targetId)
-        if (!text) return { ok: false, message: '没有可分析的字幕内容' }
-        const value = await ai.generateSummary(payload.title ?? '', text)
-        const provider = ai.currentProviderName()
-        db.saveAnalysis({
-          targetType: payload.targetType,
-          targetId: payload.targetId,
-          kind: 'summary',
-          payload: JSON.stringify({ text: value }),
-          provider
-        })
-        return { ok: true, data: { kind: 'summary', value, provider, createdAt: Date.now() } }
-      } catch (err) {
-        return { ok: false, message: (err as Error).message }
-      }
-    }
-  )
-
-  ipcMain.handle(
-    'ai:tags',
-    async (
-      _e,
-      payload: { targetType: 'video' | 'doc'; targetId: number; title?: string }
-    ): Promise<OpResult<AiResult<AiTagSuggestion[]>>> => {
-      try {
-        const text = gatherText(payload.targetType, payload.targetId)
-        if (!text) return { ok: false, message: '没有可分析的字幕内容' }
-        const suggestions = await ai.generateTags(payload.title ?? '', text)
-        if (!suggestions.length) return { ok: false, message: '模型没有给出可解析的标签建议' }
-        // 标出哪些标签库里已经有了（界面据此显示「已有」/「新建」）
-        const existing = new Set(db.listTags().map((t) => t.name))
-        const withFlag = suggestions.map((s) => ({ ...s, exists: existing.has(s.name) }))
-        const provider = ai.currentProviderName()
-        db.saveAnalysis({
-          targetType: payload.targetType,
-          targetId: payload.targetId,
-          kind: 'tags',
-          payload: JSON.stringify({ tags: withFlag }),
-          provider
-        })
-        return {
-          ok: true,
-          data: { kind: 'tags', value: withFlag, provider, createdAt: Date.now() }
-        }
-      } catch (err) {
-        return { ok: false, message: (err as Error).message }
-      }
-    }
-  )
-
-  /** 标题建议（给切片命名用，不落库：结果会被用户改，存了反而是垃圾） */
-  ipcMain.handle(
-    'ai:title',
-    async (_e, payload: { text: string }): Promise<OpResult<string>> => {
-      try {
-        const value = await ai.generateTitle(payload?.text ?? '')
-        if (!value) return { ok: false, message: '模型没有给出标题' }
-        return { ok: true, data: value }
-      } catch (err) {
-        return { ok: false, message: (err as Error).message }
-      }
-    }
-  )
-
-  /** 逐句解释（按 cue 存，同一句只留最新一条） */
-  ipcMain.handle(
-    'ai:explain',
-    async (
-      _e,
-      payload: { docId: number; index: number }
-    ): Promise<OpResult<AiResult>> => {
-      try {
-        const cues = db.loadCues(payload.docId)
-        const target = cues.find((c) => c.index === payload.index)
-        if (!target) return { ok: false, message: '找不到这条字幕' }
-        const at = cues.findIndex((c) => c.index === payload.index)
-        const context = cues
-          .slice(Math.max(0, at - 3), at + 4)
-          .map((c) => c.text)
-          .join('\n')
-        const value = await ai.explainCue(context, target.text)
-        const provider = ai.currentProviderName()
-        db.saveAnalysis({
-          targetType: 'cue',
-          // cue 没有独立主键，用 `docId * 1e6 + index` 拼一个稳定 id（同一句永远同一 id）
-          targetId: payload.docId * 1_000_000 + payload.index,
-          kind: 'explain',
-          payload: JSON.stringify({ text: value, docId: payload.docId, index: payload.index }),
-          provider
-        })
-        return { ok: true, data: { kind: 'explain', value, provider, createdAt: Date.now() } }
-      } catch (err) {
-        return { ok: false, message: (err as Error).message }
-      }
-    }
-  )
-
-  /** 读取某个对象已存的 AI 结果（不调用模型） */
-  ipcMain.handle(
-    'ai:cached',
-    (
-      _e,
-      payload: { targetType: 'video' | 'doc' | 'cue' | 'clip'; targetId: number; kind?: string }
-    ) => db.listAnalysis(payload.targetType, payload.targetId, payload.kind)
-  )
-
-  /** 云端语义打分（没建本地索引时的替代路线） */
-  ipcMain.handle(
-    'ai:rank',
-    async (
-      _e,
-      payload: { query: string; candidates: string[] }
-    ): Promise<OpResult<number[]>> => {
-      try {
-        const scores = await ai.rankByMeaning(payload?.query ?? '', payload?.candidates ?? [])
-        return { ok: true, data: scores }
-      } catch (err) {
-        return { ok: false, message: (err as Error).message }
-      }
-    }
-  )
-
-  /* --------------------------- AI 素材推荐（第八阶段） --------------------------- */
-
-  /**
-   * 语义双胞胎：找出**其它视频**里与指定片段讲同一件事的段落。
-   * 用本地向量算，不需要外部模型、也不需要配 AI。
-   */
-  ipcMain.handle(
-    'recommend:twins',
-    (
-      _e,
-      payload: { chunkId?: number; docId?: number; second?: number; limit?: number }
-    ): RecommendationResult =>
-      recommendTwins({
-        chunkId: payload?.chunkId,
-        docId: payload?.docId,
-        second: payload?.second,
-        limit: payload?.limit
-      })
-  )
-
-  /** 主题最鲜明的段落（挑高光用）：离视频铺陈基调最远 */
-  ipcMain.handle(
-    'recommend:highlights',
-    (_e, payload: { videoId: number; limit?: number }): RecommendationResult =>
-      recommendHighlights({ videoId: Number(payload?.videoId) || 0, limit: payload?.limit })
-  )
-
-  /** 最贴近整体基调的段落（做预告 / 选封面片段用） */
-  ipcMain.handle(
-    'recommend:typical',
-    (_e, payload: { videoId: number; limit?: number }): RecommendationResult =>
-      recommendTypical({ videoId: Number(payload?.videoId) || 0, limit: payload?.limit })
-  )
-
-  /**
-   * 诊断用：抽样统计跨视频相似度分布。
-   * 推荐阈值必须按语料标定，不能凭感觉猜 —— 这个接口就是用真实数据定阈值的工具。
-   */
-  ipcMain.handle('recommend:stats', (_e, payload: { samples?: number; topK?: number }) =>
-    similarityStats(payload?.samples ?? 15, payload?.topK ?? 10)
-  )
-
-  /** 诊断用：直接看某个视频的原始向量（排查「自己和自己不像」这类解码问题） */
-  ipcMain.handle('recommend:inspect', (_e, payload: { videoId: number }) =>
-    inspectVideoVectors(Number(payload?.videoId) || 0)
-  )
-
-  /* ---------------------------- 知识图谱（第八阶段） ---------------------------- */
-
-  /**
-   * 建图（主题 → 视频 → 观点 → 片段）。
-   *
-   * 全程本地：分词用运行时自带的 `Intl.Segmenter`，观点句用启发式打分，
-   * 不联网、不依赖 AI。建图可能要十几秒，所以**后台跑 + 轮询进度**，
-   * 不让 IPC 一直挂着。
-   */
-  ipcMain.handle('graph:build', async (_e, payload: { rebuild?: boolean }): Promise<OpResult> => {
-    if (graphStatus().busy) return { ok: false, message: '正在建图，请稍候' }
-    // 故意不 await：立刻返回，界面去轮询 graph:status
-    void buildGraph(Boolean(payload?.rebuild))
-    return { ok: true, message: '已开始建图' }
-  })
-
-  ipcMain.handle('graph:cancel', (): void => cancelGraph())
-
-  ipcMain.handle('graph:status', (): GraphProgress => graphStatus())
-
-  /** 图谱规模 + 上次建图时间（界面据此提示「是否需要重建」） */
-  ipcMain.handle('graph:counts', (): GraphCounts => {
-    const c = db.graphCounts()
-    return { ...c, builtAt: Number(db.getGraphMeta('builtAt') ?? 0) }
-  })
-
-  /** 主题列表（按覆盖视频数排序） */
-  ipcMain.handle('graph:topics', (_e, payload: { keyword?: string; limit?: number }) =>
-    db.listTopics(payload?.keyword ?? '', payload?.limit ?? 200)
-  )
-
-  /** 某个主题下的视频（「主题 → 视频」这一层） */
-  ipcMain.handle('graph:topicVideos', (_e, payload: { topicId: number; limit?: number }) =>
-    db.listTopicVideos(Number(payload?.topicId) || 0, payload?.limit ?? 100)
-  )
-
-  /** 某个视频的主题（「视频 → 主题」） */
-  ipcMain.handle('graph:videoTopics', (_e, payload: { videoId: number; limit?: number }) =>
-    db.listVideoTopics(Number(payload?.videoId) || 0, payload?.limit ?? 20)
-  )
-
-  /** 某个视频的观点句（「视频 → 观点」；观点句可一键加入切片任务） */
-  ipcMain.handle('graph:viewpoints', (_e, payload: { videoId: number; limit?: number }) =>
-    db.listViewpoints(Number(payload?.videoId) || 0, payload?.limit ?? 30)
-  )
 
   /* -------------------------- 剪辑文案模板（第八阶段） -------------------------- */
 
@@ -1604,7 +1389,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
             })
           }
         } finally {
-          composeAbort = null
+          // 只清理自己：取消后立刻重开时不能抹掉新任务的 controller
+          if (composeAbort === controller) composeAbort = null
         }
       })()
       return { ok: true, message: '已开始合成' }
@@ -1612,8 +1398,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   )
 
   ipcMain.handle('compose:cancel', (): void => {
+    // 同 slice:cancel：只发信号，清理由对应 run 的 finally 完成
     composeAbort?.abort()
-    composeAbort = null
   })
 
   /* --------------------------------- 数据管理 -------------------------------- */

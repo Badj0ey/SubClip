@@ -34,7 +34,7 @@ const summary = ref<{
 const keyword = ref('')
 
 const pluginOnline = computed(() => (state.bridge?.clients.length ?? 0) > 0)
-const hasCookie = computed(() => Boolean(state.settings?.biliCookie))
+const hasCookie = computed(() => Boolean(state.settings?.secretSet?.biliCookie))
 
 const kindText: Record<string, string> = {
   video: '单个视频',

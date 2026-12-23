@@ -147,7 +147,21 @@ const api = {
   },
 
   /* B站 */
+  publishConnect: ():Promise<string> => ipcRenderer.invoke('publish:configure'),
+  publishSend: (data:import('@shared/studio').Submission,image?:string):Promise<string> => ipcRenderer.invoke('publish:send',data,image),
+  publishOfficial: ():Promise<void> => ipcRenderer.invoke('publish:official'),
+  studioProjectSave: (movie:import('@shared/studio').Movie,cover:string|null):Promise<boolean> => ipcRenderer.invoke('studio:projectSave',movie,cover),
+  studioProjectOpen: ():Promise<{name:string;movie:import('@shared/studio').Movie;cover:string|null}|null> => ipcRenderer.invoke('studio:projectOpen'),
+  studioSubtitles: ():Promise<import('@shared/types').Cue[]> => ipcRenderer.invoke('studio:subtitles'),
+  studioFrame: (id:string, at:number, direction:number):Promise<number> => ipcRenderer.invoke('studio:frame',id,at,direction),
+  studioWave: (id:string):Promise<string> => ipcRenderer.invoke('studio:wave',id),
+  studioPick: (): Promise<{ id:string; name:string } | null> => ipcRenderer.invoke('studio:pick'),
+  studioExport: (movie: import('@shared/studio').Movie, format: string): Promise<string> => ipcRenderer.invoke('studio:export', movie, format),
+  studioCancel: (): Promise<void> => ipcRenderer.invoke('studio:cancel'),
+  exportJobSrt: (id?: number): Promise<number> => ipcRenderer.invoke('jobs:srt', id),
+  scanLogin: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke('bili:scan'),
   loginStatus: (): Promise<{
+    uid?: number
     loggedIn: boolean
     /** 有凭证但没能向 B站 确认（网络异常），此时 loggedIn=false 不代表凭证已失效 */
     unknown?: boolean

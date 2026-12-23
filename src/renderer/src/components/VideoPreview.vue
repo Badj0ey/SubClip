@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import UiIcon from './UiIcon.vue'
 /**
  * 视频预览（第二阶段）。
  *
@@ -245,7 +246,7 @@ const hint = computed(() => {
 
     <div class="pane-body preview-body">
       <div v-if="!video.session" class="empty preview-empty">
-        <div class="preview-ico">🎬</div>
+        <div class="preview-ico"><UiIcon name="video" :size="30"/></div>
         <div>{{ hint }}</div>
         <div v-if="errorText" class="muted" style="font-size: 12px">
           若视频为会员专享 / 地区限制，需要先在设置里配置登录状态

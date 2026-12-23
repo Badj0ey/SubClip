@@ -7,6 +7,7 @@ import type { AppSettings, Cue } from '../src/shared/types'
 import { formatTime, parseTime } from '../src/shared/time'
 import { buildRanges, normalizeRanges, totalDuration, type RangeCue } from '../src/shared/ranges'
 import {
+  joinSubtitleTracks,
   biliSubtitleToCues,
   decodeBuffer,
   parseSrt,
@@ -790,12 +791,23 @@ test('素材包：分镜表按中文宽度对齐（Markdown 表格不能歪）',
   assert.strictEqual(renderStoryboardTable([]), '_（没有片段）_', '空列表给明确占位')
 })
 
-test('素材包：README 含文案 / 标签 / 分镜 / 明细，且标签去重井号', () => {
+test('队列 SRT：片头、跨边界、空白段与重复片段按成片时间重新编号', () => {
+  const segment = { duration: 30, cues: [
+    { start: -1, end: 1, text: '开头' }, { start: 2, end: 5, text: '大家晚上好' },
+    { start: 29, end: 32, text: '结尾' }, { start: 31, end: 33, text: '区间之外' }
+  ] }
+  const result = joinSubtitleTracks([{ duration: 5, cues: [] }, segment, { duration: 2, cues: [] }, segment])
+  assert.deepEqual(result.map(c => [c.index, c.start, c.end]), [
+    [1,5,6], [2,7,10], [3,34,35], [4,37,38], [5,39,42], [6,66,67]
+  ])
+})
+
+test('素材包：README 含文案 / 标签 / 明细，且标签去重井号', () => {
   const readme = renderKitReadme(kitInput)
   assert.ok(readme.startsWith('# 短视频剪辑的三个关键'), '标题在第一行')
   assert.ok(readme.includes('本期聊聊剪辑节奏。'), '应含简介')
   assert.ok(readme.includes('#人工智能 #剪辑'), '标签要统一带 #，且不出现 ##')
-  assert.ok(readme.includes('## 分镜表'), '应含分镜表')
+  assert.ok(!readme.includes('## 分镜表'), '不再输出分镜表')
   assert.ok(readme.includes('01:02:05'), '应含原片时间（而不是成片内时间）')
   assert.ok(readme.includes('**字幕稿**'), '应含字幕稿')
   assert.ok(readme.includes('P2'), '跨分P 要标出')
@@ -806,7 +818,7 @@ test('素材包：缺内容时不出现空白章节', () => {
   const bare = renderKitReadme({ ...kitInput, description: '   ', tags: [], source: undefined })
   assert.ok(!bare.includes('## 发布文案'), '没简介就不该出现「发布文案」标题')
   assert.ok(!bare.includes('## 话题标签'), '没标签就不该出现「话题标签」标题')
-  assert.ok(bare.includes('## 分镜表'), '分镜表始终要有')
+  assert.ok(bare.includes('## 片段明细'), '保留片段明细')
 })
 
 test('素材包：CSV 转义正确（备注里有逗号与引号也不能串列）', () => {
@@ -1802,7 +1814,10 @@ function baseSettings(): AppSettings {
     shortcuts: DEFAULT_SHORTCUTS,
     readLine: true,
     videoAutoFollow: true,
+    preferNvenc: true,
     sliceQuality: 80,
+    qualityPolicy: 'strict',
+    browserSync: true,
     sliceConcurrency: 3,
     sliceNameTemplate: DEFAULT_NAME_TEMPLATE,
     sliceBurnSubtitles: false,

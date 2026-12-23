@@ -212,9 +212,19 @@ async function saveEdit(): Promise<void> {
   ui.showToast('模板已保存', 'success')
 }
 
-async function createTemplate(): Promise<void> {
-  const name = window.prompt('新模板名称', '我的模板')
+const creating = ref(false)
+const createName = ref('我的模板')
+
+/** 新建模板：Electron 不支持 window.prompt，改用页内小弹窗 */
+function openCreate(): void {
+  createName.value = '我的模板'
+  creating.value = true
+}
+
+async function confirmCreate(): Promise<void> {
+  const name = createName.value.trim()
   if (!name) return
+  creating.value = false
   const id = `custom-${Date.now()}`
   const res = await window.api.templateSave({
     id,
@@ -279,7 +289,7 @@ watch(
         >
           {{ t.name }}<span v-if="t.builtin" class="tpl-badge">内置</span>
         </button>
-        <button class="btn sm" type="button" @click="createTemplate">+ 新建</button>
+        <button class="btn sm" type="button" @click="openCreate">+ 新建</button>
       </div>
     </header>
 
@@ -366,6 +376,30 @@ watch(
             占位符：<code>{token}</code> 普通替换；<code>{@list:token}</code> 逐行展开；
             <code>{#tag}</code> 拼成 #话题。未知占位符<strong>原样保留</strong>，方便看出拼错。
           </p>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="creating" class="mask" @click.self="creating = false">
+      <div class="modal" style="width: 420px" role="dialog" aria-modal="true" aria-label="新建模板">
+        <h3>新建模板</h3>
+        <label class="tpl-field">
+          <span class="tpl-label">模板名</span>
+          <input
+            v-model="createName"
+            class="input"
+            type="text"
+            maxlength="40"
+            autofocus
+            @keydown.enter.prevent="confirmCreate"
+            @keydown.esc.prevent="creating = false"
+          />
+        </label>
+        <div class="row" style="justify-content: flex-end; gap: 8px; margin-top: 14px">
+          <button class="btn" type="button" @click="creating = false">取消</button>
+          <button class="btn primary" type="button" :disabled="!createName.trim()" @click="confirmCreate">
+            创建
+          </button>
         </div>
       </div>
     </div>

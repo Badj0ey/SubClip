@@ -180,3 +180,15 @@
 @media (prefers-reduced-motion: reduce) {
   :where(.btn, .header-icon, .topbar-command):active:not(:disabled) { transform: none; }
 }
+
+/* Workspace refinement: restrained chrome, readable controls and resilient dialogs. */
+.topbar { box-shadow: none; }
+.brand-mark { background: var(--accent-solid); box-shadow: none; }
+.brand-copy small { font-size: 9px; }
+.view-title { line-height: 1.35; }
+.view-sub { line-height: 1.65; }
+:where(.input, .select) { min-width: 0; }
+:where(.modal, .dialog) { max-width: calc(100vw - 32px); }
+:where(.cue, .range-item, .tnode) { overflow-wrap: anywhere; }
+:where(.btn, .header-icon):focus-visible { outline-offset: 2px; }
+:where(input, textarea)::placeholder { color: var(--text-dim); opacity: .85; }

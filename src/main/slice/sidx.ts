@@ -154,6 +154,18 @@ export function computeRange(
   }
 
   let i = chunks.findIndex((c) => c.time > startSec)
+  /**
+   * 起点超过了该分P 的实际时长（字幕时间轴漂移、导入的任务 JSON 与真实时长不符、
+   * 视频被截短…）。以前音频会走到 `chunks[-1].time` 抛
+   * `Cannot read properties of undefined`，视频则被兜成第 0 片、产出 0.05s 空片还记成功。
+   * 这里直接给出用户能看懂的错误。
+   */
+  if (i < 0) {
+    const total = chunks[chunks.length - 1]?.time ?? 0
+    throw new Error(
+      `该分P 的实际时长约 ${total.toFixed(1)}s，不足以从 ${startSec.toFixed(1)}s 开始切片`
+    )
+  }
   if (i > 0) i -= 1
   // 视频要往前多取 3 个分片；不足 3 个时直接从头开始（否则 seek 后开头会花屏）
   if (isVideo) i = i > 3 ? i - 3 : 0

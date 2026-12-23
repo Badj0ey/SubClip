@@ -26,6 +26,15 @@ import { useJobsStore } from '../stores/jobs'
 import { useSettingsStore } from '../stores/settings'
 import { useUiStore } from '../stores/ui'
 
+async function exportSrt(id?: number): Promise<void> {
+  try {
+    const count = await window.api.exportJobSrt(id)
+    if (count) ui.showToast('已导出 ' + count + ' 条字幕', 'success')
+  } catch (error) {
+    ui.showToast((error as Error).message, 'error')
+  }
+}
+
 const jobs = useJobsStore()
 const ui = useUiStore()
 // `clip` / `settings` 在下方「执行切片」一节使用（切片动作与输出目录都在那边）
@@ -186,11 +195,11 @@ function goLibrary(): void {
 <template>
   <section class="jobs" aria-label="剪辑任务">
     <header class="view-head">
-      <h2 class="view-title">剪辑任务</h2>
+      <h2 class="view-title">导出任务</h2>
       <span class="view-sub muted">{{ headSummary }}</span>
       <span class="grow"></span>
       <button class="btn sm" :disabled="jobs.loading" @click="jobs.load()">刷新</button>
-      <button class="btn" @click="goLibrary">去挑素材</button>
+      <button class="btn" @click="goLibrary">选择素材</button>
     </header>
 
     <nav class="stage-tabs" role="tablist" aria-label="任务状态">
@@ -237,6 +246,7 @@ function goLibrary(): void {
         清单导入 / 导出（3.7.0 从右栏搬来）。
         它操作的是**任务清单**（换机器继续切），属于任务管理，所以跟着搬到这一页。
       -->
+      <button class="btn sm" title="按当前队列顺序合并，重新计算时间" @click="exportSrt()">合并导出 SRT</button>
       <button class="btn sm" title="把队列导出成 JSON（换台机器继续切）" @click="clip.exportJson()">
         导出清单
       </button>
@@ -281,6 +291,7 @@ function goLibrary(): void {
           >
             ▶
           </button>
+          <button class="btn sm" title="以此片段起点为零导出字幕" @click="exportSrt(j.id)">SRT</button>
           <button class="btn sm" title="上移" @click="jobs.move(j.id, -1)">↑</button>
           <button class="btn sm" title="下移" @click="jobs.move(j.id, 1)">↓</button>
         </li>

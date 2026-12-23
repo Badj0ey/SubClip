@@ -779,6 +779,7 @@ export type LoginProbeState = 'in' | 'out' | 'unknown'
 
 export interface LoginProbe {
   state: LoginProbeState
+  uid?: number
   name?: string
   avatar?: string
 }
@@ -800,6 +801,7 @@ export async function probeLogin(cookie: string, retries = 2): Promise<LoginProb
     const d = res?.data
     return {
       state: d?.isLogin ? 'in' : 'out',
+      uid: Number(d?.mid) || undefined,
       name: d?.uname || undefined,
       avatar: d?.face || undefined
     }

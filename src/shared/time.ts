@@ -41,6 +41,7 @@ export function parseTime(raw: string): number {
 
   // 中文写法：1分30秒 / 1时2分3秒
   if (/[一-龥]/.test(text)) {
+    if (!/^(?:(?:\d+(?:\.\d+)?)\s*(?:小时|时)\s*)?(?:(?:\d+(?:\.\d+)?)\s*分\s*)?(?:(?:\d+(?:\.\d+)?)\s*秒\s*)?$/.test(text)) return NaN
     const h = /(\d+(?:\.\d+)?)\s*(?:小时|时)/.exec(text)
     const m = /(\d+(?:\.\d+)?)\s*分/.exec(text)
     const s = /(\d+(?:\.\d+)?)\s*秒/.exec(text)
@@ -55,18 +56,22 @@ export function parseTime(raw: string): number {
   }
 
   // 纯数字（秒）
-  if (/^\d+(?:\.\d+)?$/.test(text)) return parseFloat(text)
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const n = Number(text)
+    return Number.isFinite(n) ? n : NaN
+  }
 
   // 统一分隔符：把逗号替换为点，便于处理毫秒
   text = text.replace(',', '.')
   const parts = text.split(':').map((p) => p.trim())
   if (parts.length < 2 || parts.length > 3) return NaN
 
-  const nums = parts.map((p) => (p === '' ? 0 : parseFloat(p)))
-  if (nums.some((n) => Number.isNaN(n))) return NaN
+  if (parts.some((p) => !/^\d+(?:\.\d+)?$/.test(p))) return NaN
+  const nums = parts.map(Number)
+  if (nums.some((n) => !Number.isFinite(n))) return NaN
 
-  if (nums.length === 3) return nums[0] * 3600 + nums[1] * 60 + nums[2]
-  return nums[0] * 60 + nums[1]
+  const seconds = nums.length === 3 ? nums[0] * 3600 + nums[1] * 60 + nums[2] : nums[0] * 60 + nums[1]
+  return Number.isFinite(seconds) ? seconds : NaN
 }
 
 /** 时间范围的可读描述 */

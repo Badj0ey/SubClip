@@ -5,6 +5,7 @@ import './styles/tokens.css'
 import './styles/foundation.css'
 import './styles/workspace.css'
 import './styles/polish.css'
+import './styles/studio.css'
 import { resetStoreCache } from './store'
 
 /**
